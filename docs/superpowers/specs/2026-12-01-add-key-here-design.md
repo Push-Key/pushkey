@@ -143,8 +143,10 @@ Where the logic lives
 - `--popup`: window behaviour for the menu: timed prompts (G6), the closing countdown and
   pause (G7). Windows only; elsewhere it prints one line and runs without timers.
 - `--idle-timeout`: seconds per prompt, default 120 with `--popup`.
-- The menu runs `add --here --folder "<folder>" --popup`. The command line never holds a
-  value.
+- The menu runs `add --here --popup --folder "<folder>"`, the folder last: Explorer passes
+  a drive root as `D:\`, and `"D:\"` ends in an escaped quote; with the folder last only
+  the folder argument is damaged and the CLI repairs it (a trailing `"` dropped, a bare
+  `D:` read as `D:\`). The command line never holds a value.
 - Under `--popup` one wrapper around the whole run, unlock included, catches
   `SystemExit` and unexpected exceptions so every exit path reaches the end-of-run step
   (5.2 step 10). `_connect_error_exit` and the wrong-password exit call `sys.exit`
@@ -245,8 +247,8 @@ Without `--popup` nothing changes: `getpass` and `input` as today.
 Each gets the text `Add key with Pushkey`, an `Icon`, and a `command` subkey whose
 default value is the command line:
 
-- run from source or pip: `"<python.exe>" "<absolute path of pushkey_cli.py>" add --here --folder "%1" --popup`;
-- run as a frozen exe: `"<pushkey-cli.exe>" add --here --folder "%1" --popup`, with a
+- run from source or pip: `"<python.exe>" "<absolute path of pushkey_cli.py>" add --here --popup --folder "%1"`;
+- run as a frozen exe: `"<pushkey-cli.exe>" add --here --popup --folder "%1"`, with a
   warning that Smart App Control may block an unsigned exe.
 
 (`%V` in place of `%1` for the `Background` key.)
