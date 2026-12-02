@@ -7,6 +7,7 @@ import sys
 import pytest
 
 import pushkey_connect as pc
+import pushkey_tiers
 from pushkey_projectfs import validate_env_relpath
 from pushkey_vault import load_config, save_config
 
@@ -94,6 +95,8 @@ def test_names_to_fill_reads_sample_and_dedups(tmp_path):
 
 def test_names_to_fill_no_template(tmp_path):
     proj, key, cfg = _setup(tmp_path)
+    (proj / ".env").write_text("A=1\n")
+    (proj / ".env.local").write_text("B=1\n")
     assert pc.names_to_fill({}, key, ".env") == []
 
 
@@ -102,3 +105,34 @@ def test_names_to_fill_subfolder_template(tmp_path):
     (proj / "web").mkdir()
     (proj / "web" / ".env.example").write_text("E=\n")
     assert pc.names_to_fill({}, key, "web/.env") == ["E"]
+
+
+def test_nearest_registered_sibling_with_same_prefix(tmp_path):
+    proj, key, cfg = _setup(tmp_path)
+    (tmp_path / "proj2").mkdir()
+    assert pc.nearest_registered(cfg, str(tmp_path / "proj2")) is None
+
+
+def test_names_to_fill_keeps_names_connected_in_other_projects(tmp_path, monkeypatch):
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "team")  # two projects
+    proj, key, cfg = _setup(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    other_key, _ = pc.register_project(str(other))
+    (proj / ".env.example").write_text("A=\nB=\n")
+    assert pc.names_to_fill(_vault(other_key, "B"), key, ".env") == ["A", "B"]
+
+
+def test_default_target_file_skips_unnormalised_default_like_suggest(tmp_path):
+    proj, key, cfg = _setup(tmp_path)
+    cfg["projects"][key]["default_file"] = "./.env.development"
+    save_config(cfg)
+    cfg = load_config(strict=True)
+    assert pc.default_target_file(cfg, key, str(proj)) == ".env"
+
+
+def test_names_to_fill_invalid_file_reads_nothing(tmp_path):
+    proj, key, cfg = _setup(tmp_path)
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / ".env.example").write_text("Z=\n")
+    assert pc.names_to_fill({}, key, "../x/.env") == []

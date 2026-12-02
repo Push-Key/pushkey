@@ -1404,18 +1404,18 @@ def default_target_file(config: dict, project: str, folder: str) -> str:
         registered = registered_projects(config)
         key = _find_registered(registered, project)
         default = registered[key].get("default_file") if key is not None else None
-        if isinstance(default, str) and default and default != ".env":
-            try:
-                return pushkey_projectfs.validate_env_relpath(default)
-            except pushkey_projectfs.ProjectPathError:
-                pass
+        if isinstance(default, str) and default != ".env" and _is_env_path(default):
+            return default  # the same test suggest() applies to default_file
     name = ".env.local" if _has_framework_config(folder) else ".env"
     return f"{sub}/{name}" if sub else name
 
 
 def names_to_fill(vault: dict, project: str, file: str) -> list[str]:
     """Template names (.env.example, then .env.sample, beside ``file``) not yet filled; names only."""
-    relpath = _norm_file(file)
+    try:
+        relpath = pushkey_projectfs.validate_env_relpath(file)
+    except pushkey_projectfs.ProjectPathError:
+        return []  # never read templates outside the project
     folder = str(Path(project, *relpath.split("/")[:-1]))
     present = set(_env_names(project, relpath))
     for entry in (vault or {}).values():
