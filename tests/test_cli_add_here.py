@@ -1053,3 +1053,101 @@ def test_add_here_returns_false_when_replace_cannot_write_the_file_here(world, m
     assert world.disk()[NAME]["value"] == NEW
     assert seen == [False]
     assert NEW not in capsys.readouterr().out
+
+
+# -- fix round 1: every check that needs no value runs before the hidden prompt ----------------
+
+
+def _track_env(world, text="A=1\n"):
+    """This project's .env exists and git tracks it (a connect or sync must refuse it)."""
+    import subprocess
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    (world.folder / ".env").write_text(text, encoding="utf-8")
+    subprocess.run([*git, "init"], cwd=world.folder, check=True, capture_output=True)
+    subprocess.run([*git, "add", "-f", ".env"], cwd=world.folder, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "x"], cwd=world.folder, check=True, capture_output=True)
+
+
+def test_choice_3_refuses_a_variable_the_original_key_holds_before_asking_the_value(world, monkeypatch, capsys):
+    other = _other_project(world)
+    _connect_here_too(world)
+    before = world.disk()
+    here_before = world.read()
+    asked = feed(monkeypatch, [NAME, "3", ""], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "var_taken" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() == here_before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+
+
+def test_choice_3_refuses_a_file_git_tracks_before_asking_the_value(world, monkeypatch, capsys):
+    _other_project(world)
+    _track_env(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "3", ""], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_IO
+    assert "file_tracked_by_git" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() == "A=1\n"
+
+
+def test_choice_2_refuses_a_variable_another_key_holds_before_asking_the_value(world, monkeypatch, capsys):
+    other = _other_project(world)
+    world.put(
+        "HOLDER", value="holder-val",
+        connections=[{"project": world.project, "file": ".env", "var": NAME, "added": "2026-01-01T00:00:00"}],
+        projects=[world.project],
+    )
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "var_taken" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert world.read() is None
+
+
+def test_choice_2_refuses_a_file_git_tracks_before_asking_the_value(world, monkeypatch, capsys):
+    other = _other_project(world)
+    _track_env(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_IO
+    assert "file_tracked_by_git" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert world.read() == "A=1\n"
+
+
+def test_add_here_returns_false_when_replace_cannot_write_the_file_connected_here(world, monkeypatch, capsys):
+    other = _other_project(world)
+    _connect_here_too(world)
+    _track_env(world, f"{NAME}={OLD}\n")
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert world.disk()[NAME]["value"] == NEW
+    assert f"{NAME}={NEW}" in _lines_of(world.read(folder=other))
+    assert world.read() == f"{NAME}={OLD}\n"
+    assert seen == [False]
+    assert NEW not in capsys.readouterr().out

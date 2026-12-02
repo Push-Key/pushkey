@@ -954,7 +954,7 @@ def _add_here(args, vault, password, vault_key, scopes):
     if key in vault:
         return _existing_key_flow(args, vault, password, vault_key, key, var, project, file, scopes=scopes)
     value = _ask_value(key)
-    result =_connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
+    result = _connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
     return bool(result is not None and result.written)
 
 
@@ -985,11 +985,9 @@ def _existing_key_flow(args, vault, password, vault_key, key, var, project, file
     if answer == "4":
         print("Cancelled.")
         return False
-    args.project = project
-    args.file = file
     args.as_var = var
     if answer == "2":
-        return _replace_and_connect(args, vault, password, vault_key, key, var, project, file, scopes=scopes)
+        return _replace_and_connect(args, vault, password, vault_key, key, var, project, file, config, scopes=scopes)
     if answer == "1":
         result = _connect_flow(args, vault, password, vault_key, key, value=None)
         return bool(result is not None and result.written)
@@ -1006,23 +1004,30 @@ def _existing_key_flow(args, vault, password, vault_key, key, var, project, file
         _connect_error_exit(_pc.ConnectError("invalid_var", {"var": new_name}))
     if new_name in vault:
         _connect_error_exit(_pc.ConnectError("key_exists", {"key": new_name}))
+    try:
+        # Every refusal that needs no value (var_taken, a file git tracks, a bad path) comes before the prompt.
+        _pc.preview(vault, config, key_name=new_name, project=project, file=file, var=var, value="")
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
     value = _ask_value(new_name)
     result = _connect_flow(args, vault, password, vault_key, new_name, value=value, notes=args.notes or "")
     return bool(result is not None and result.written)
 
 
-def _replace_and_connect(args, vault, password, vault_key, key, var, project, file, *, scopes=None):
+def _replace_and_connect(args, vault, password, vault_key, key, var, project, file, config, *, scopes=None):
     """Choice 2: one new value for the key everywhere it is used, and connect it here.
 
-    Nothing is saved or written until every question has been answered "y".
+    Every refusal that needs no value comes before the hidden prompt; nothing is saved
+    or written until every question has been answered "y".
     """
-    try:
-        config = _connect_config()
-    except _CORE_ERRORS as error:
-        _connect_error_exit(error)
-    value = _ask_value(key, f"New value for {key} (hidden): ")
     connections = _connections_of(vault.get(key))
     here = any(_pc._matches(conn, project, file, var) for conn in connections)
+    if not here:
+        try:
+            _pc.preview(vault, config, key_name=key, project=project, file=file, var=var)
+        except _CORE_ERRORS as error:
+            _connect_error_exit(error)
+    value = _ask_value(key, f"New value for {key} (hidden): ")
     preview = None
     if not here:
         try:
