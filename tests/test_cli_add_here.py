@@ -556,3 +556,142 @@ def test_shell_refuses_add_here(world, monkeypatch, capsys):
     assert "add --here runs from a folder window, not inside the shell." in captured.out + captured.err
     assert world.read() is None
     assert world.disk() == before
+
+
+# -- fix round 1: --as and --file with --here, name checked before the value, the result --------
+
+
+def _spy_add_here(monkeypatch):
+    """What `_add_here` returns (the value the popup pause reads); the real function still runs."""
+    seen = []
+    real = cli._add_here
+
+    def spy(*args, **kwargs):
+        outcome = real(*args, **kwargs)
+        seen.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(cli, "_add_here", spy)
+    return seen
+
+
+def test_here_as_option_names_the_variable_in_the_file(world, monkeypatch):
+    feed(monkeypatch, ["y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder, "MY_TOKEN", "--as", "OTHER_VAR")
+
+    lines = (world.read() or "").splitlines()
+    assert code == 0
+    assert "MY_TOKEN" in world.disk()
+    assert f"OTHER_VAR={SECRET}" in lines
+    assert not any(line.startswith("MY_TOKEN=") for line in lines)
+
+
+def test_here_file_option_writes_that_file(world, monkeypatch):
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder, "--file", ".env.dev")
+
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read(".env.dev") or "")
+    assert world.read(".env") is None
+
+
+def test_here_file_option_names_come_from_the_templates_beside_that_file(world, monkeypatch, capsys):
+    web = _web_folder(world)
+    _write_template(world.folder, "ROOT_ONLY")
+    _write_template(web, "WEB_ONLY")
+    feed(monkeypatch, ["1", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder, "--file", "web/.env.dev")
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "  1  WEB_ONLY" in out
+    assert "ROOT_ONLY" not in out
+    assert f"WEB_ONLY={SECRET}" in (world.read("web/.env.dev") or "")
+
+
+def test_here_subfolder_choice_line_shows_the_file_option(world, monkeypatch, capsys):
+    web = _web_folder(world)
+    feed(monkeypatch, ["1", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web, "--file", "web/.env.dev")
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "  1  Save to acme-web (web/.env.dev)" in out
+    assert "web/.env.local" not in out
+    assert f"WEB_KEY={SECRET}" in (world.read("web/.env.dev") or "")
+
+
+@pytest.mark.parametrize("spelling", ["./web/.env", "web\.env"])
+def test_here_unnormalised_file_option_label_and_names_share_one_folder(world, monkeypatch, capsys, spelling):
+    web = _web_folder(world)
+    _write_template(world.folder, "ROOT_ONLY", template=".env.sample")
+    _write_template(web, "WEB_ONLY")
+    feed(monkeypatch, ["1", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder, "--file", spelling)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Not filled in yet (from .env.example):" in out
+    assert "  1  WEB_ONLY" in out
+    assert "ROOT_ONLY" not in out
+    assert ".env.sample" not in out
+
+
+@pytest.mark.parametrize("via", ["typed", "argument"])
+def test_here_invalid_name_is_refused_before_the_value_is_asked(world, monkeypatch, capsys, via):
+    before = world.disk()
+    asked = feed(monkeypatch, ["MY TOKEN"] if via == "typed" else [], [SECRET])
+    extra = [] if via == "typed" else ["MY TOKEN"]
+
+    code = _here(monkeypatch, world.folder, *extra)
+
+    expected, expected_code = cli._describe_core_error(pc.ConnectError("invalid_var", {"var": "MY TOKEN"}))
+    assert asked.secrets == []
+    assert code == expected_code == cli.EXIT_USAGE
+    assert expected in capsys.readouterr().err
+    assert world.disk() == before
+    assert world.read() is None
+
+
+def test_add_here_returns_true_after_the_file_is_written(world, monkeypatch):
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+    assert seen == [True]
+
+
+def test_add_here_returns_false_when_the_user_answers_no_at_confirm(world, monkeypatch):
+    seen = _spy_add_here(monkeypatch)
+    before = world.disk()
+    feed(monkeypatch, ["MY_TOKEN", "n"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert seen == [False]
+    assert world.read() is None
+    assert world.disk() == before
+
+
+def test_add_here_returns_false_when_the_file_is_tracked_by_git(world, monkeypatch, capsys):
+    seen = _spy_add_here(monkeypatch)
+    monkeypatch.setattr(
+        pc, "_write_assignments",
+        lambda project, file, values: pc._WriteOutcome("file_tracked_by_git", {}, False),
+    )
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "Connected, not written: file_tracked_by_git" in capsys.readouterr().out
+    assert seen == [False]

@@ -836,7 +836,7 @@ def _here_decide(args, config, folder, token):
     if not sub:
         print(f"Project  {name}")
         return _HerePlan(folder, project, "", False, False)
-    file = _pc.default_target_file(config, project, folder)
+    file = getattr(args, "file", None) or _pc.default_target_file(config, project, folder)
     print(f"This is inside project {name}.")
     print(f"  1  Save to {name} ({file})")
     print(f"  2  Make {folder_name} its own project")
@@ -877,7 +877,7 @@ def _here_resolve(args):
 def _pick_name(vault, project, file):
     names = _pc.names_to_fill(vault, project, file)
     if names:
-        folder = Path(project, *file.split("/")[:-1])
+        folder = Path(project, *_pfs.validate_env_relpath(file).split("/")[:-1])
         templates = [t for t in _pc._TEMPLATE_FILES if (folder / t).is_file()] or [_pc._TEMPLATE_FILES[0]]
         print(f"Not filled in yet (from {', '.join(templates)}):")
         for number, name in enumerate(names, 1):
@@ -946,10 +946,13 @@ def _add_here(args, vault, password, vault_key, scopes):
     if key in vault:
         print(f"Error: '{key}' already exists. Use 'rotate' to update.", file=sys.stderr)
         return False
+    if args.as_var is None:
+        args.as_var = typed if typed != key else None
+    if not _pc._VAR_NAME.fullmatch(args.as_var or key):
+        _connect_error_exit(_pc.ConnectError("invalid_var", {"var": args.as_var or key}))
     value = _ask_value(key)
     args.project = project
     args.file = file
-    args.as_var = typed if typed != key else None
     result = _connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
     return bool(result is not None and result.written)
 
