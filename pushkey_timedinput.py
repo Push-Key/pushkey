@@ -26,19 +26,67 @@ class InputCancelled(Exception):
 
 def available() -> bool:
     """True on Windows with ``msvcrt`` importable and a console on stdin."""
-    return False
+    if sys.platform != "win32":
+        return False
+    try:
+        import msvcrt  # noqa: F401
+    except ImportError:
+        return False
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, ValueError):
+        return False
 
 
 def _next_key(deadline: Optional[float]) -> Optional[str]:
     """The next character typed, or None once ``time.monotonic()`` passes ``deadline``."""
-    return None
+    import msvcrt
+
+    while True:
+        if msvcrt.kbhit():
+            return msvcrt.getwch()
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def _deadline(timeout: Optional[float]) -> Optional[float]:
+    return None if timeout is None else time.monotonic() + timeout
 
 
 def read_line(prompt: str, *, hidden: bool, timeout: Optional[float], stream: Optional[TextIO] = None) -> str:
     """Show ``prompt``, read keys until Enter and return the text typed."""
-    return ""
+    out = stream if stream is not None else sys.stdout
+    out.write(prompt)
+    out.flush()
+    chars: list[str] = []
+    while True:
+        key = _next_key(_deadline(timeout))
+        if key is None:
+            raise InputTimeout(timeout)
+        if key in ("\r", "\n"):
+            out.write("\n")
+            out.flush()
+            return "".join(chars)
+        if key == "\x03":
+            raise InputCancelled()
+        if key in ("\x00", "\xe0"):
+            if _next_key(_deadline(timeout)) is None:
+                raise InputTimeout(timeout)
+            continue
+        if key == "\x08":
+            if chars:
+                chars.pop()
+                if not hidden:
+                    out.write("\b \b")
+                    out.flush()
+            continue
+        chars.append(key)
+        if not hidden:
+            out.write(key)
+            out.flush()
 
 
 def wait_any_key(timeout: Optional[float]) -> bool:
     """True if a key arrived before ``timeout`` seconds (None waits forever)."""
-    return False
+    return _next_key(_deadline(timeout)) is not None
