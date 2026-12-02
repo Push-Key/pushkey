@@ -325,13 +325,14 @@ def test_popup_error_pauses(world, monkeypatch, capsys, keys, waits):
 
 
 def test_popup_name_already_in_the_vault_pauses_with_a_failure(world, monkeypatch, capsys, keys, waits):
-    keys.type("EXISTING\r")
+    keys.type("EXISTING\r4\r")  # Task 4: the saved name offers four choices; 4 cancels
 
     code = _popup(monkeypatch, world.folder)
 
     out = _text(capsys)
     assert code not in (0, None)
-    assert "already exists" in out
+    assert "EXISTING is already in the vault." in out
+    assert "Cancelled." in out
     assert CLOSE in out
     assert waits.seen == [None]
     assert "Closing in 5 s." not in out
