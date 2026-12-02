@@ -373,7 +373,10 @@ class _TimedPrompts:
         self.timeout = timeout
 
     def secret(self, prompt):
-        return _td.read_line(prompt, hidden=True, timeout=self.timeout)
+        value = _td.read_line(prompt, hidden=True, timeout=self.timeout)
+        if _td.flush_keys():
+            print("Extra pasted text was discarded.")
+        return value
 
     def line(self, prompt):
         return _td.read_line(prompt, hidden=False, timeout=self.timeout)
@@ -1772,17 +1775,29 @@ def _run_popup(args, body):
                 print(stop.code, file=sys.stderr)
             code = EXIT_ERROR
     except Exception as error:
-        print(f"Error: {type(error).__name__}: {error}", file=sys.stderr)
+        detail = f"Error: {type(error).__name__}"
+        if isinstance(error, OSError):
+            if error.strerror:
+                detail += f": {error.strerror}"
+            if error.filename:
+                detail += f" ({error.filename})"
+        print(detail, file=sys.stderr)
     finally:
         _PROMPTS = previous
-    if saved:
-        print(f"Closing in {_POPUP_CLOSE_SECONDS} s. Press any key to keep it open.")
-        if _td.wait_any_key(_POPUP_CLOSE_SECONDS):
+    try:
+        if saved:
+            _td.flush_keys()
+            print(f"Closing in {_POPUP_CLOSE_SECONDS} s. Press any key to keep it open.")
+            if _td.wait_any_key(_POPUP_CLOSE_SECONDS):
+                _td.flush_keys()
+                print(_POPUP_PRESS_KEY)
+                _td.wait_any_key(None)
+        elif pause:
+            _td.flush_keys()
             print(_POPUP_PRESS_KEY)
             _td.wait_any_key(None)
-    elif pause:
-        print(_POPUP_PRESS_KEY)
-        _td.wait_any_key(None)
+    except KeyboardInterrupt:
+        pass
     sys.exit(code)
 
 

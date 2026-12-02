@@ -87,6 +87,19 @@ def read_line(prompt: str, *, hidden: bool, timeout: Optional[float], stream: Op
             out.flush()
 
 
+def flush_keys() -> int:
+    """Discard the keys already waiting in the console buffer and return how many."""
+    count = 0
+    while _next_key(time.monotonic()) is not None:
+        count += 1
+    return count
+
+
 def wait_any_key(timeout: Optional[float]) -> bool:
     """True if a key arrived before ``timeout`` seconds (None waits forever)."""
-    return _next_key(_deadline(timeout)) is not None
+    key = _next_key(_deadline(timeout))
+    if key is None:
+        return False
+    if key in ("\x00", "\xe0"):
+        _next_key(_deadline(timeout))
+    return True

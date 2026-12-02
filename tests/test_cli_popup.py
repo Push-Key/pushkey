@@ -53,8 +53,17 @@ class _World:
         return path.read_text(encoding="utf-8") if path.exists() else None
 
 
+class _Buffered(str):
+    """A key already sitting in the console buffer: a poll (`flush_keys`) can take it."""
+
+
 class _Keys:
-    """The keys the console delivers; `None` stands for an idle limit that passed."""
+    """The keys the console delivers; `None` stands for an idle limit that passed.
+
+    Keys from `type` arrive only when a read waits for them. Keys from `buffered` or the
+    second argument of `paste` are already in the console buffer, so a poll (a deadline that
+    has passed, which is how `flush_keys` reads) takes them too.
+    """
 
     def __init__(self):
         self.queue = []
@@ -65,10 +74,21 @@ class _Keys:
         for text in texts:
             self.queue.extend(text)
 
+    def buffered(self, text):
+        self.queue.extend(_Buffered(char) for char in text)
+
+    def paste(self, typed, extra):
+        self.type(typed)
+        self.buffered(extra)
+
     def idle(self):
         self.queue.append(None)
 
     def next(self, deadline):
+        if deadline is not None and deadline <= time.monotonic():
+            if self.queue and isinstance(self.queue[0], _Buffered):
+                return str(self.queue.pop(0))
+            return None
         self.deadlines.append(deadline)
         if not self.queue:
             self.starved = True
@@ -85,7 +105,10 @@ class _Waits:
 
     def __call__(self, timeout):
         self.seen.append(timeout)
-        return self.answers.pop(0) if self.answers else True
+        answer = self.answers.pop(0) if self.answers else True
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
 
 @pytest.fixture(autouse=True)
@@ -321,9 +344,124 @@ def test_popup_unexpected_exception_pauses(world, monkeypatch, capsys, keys, wai
 
     out = _text(capsys)
     assert code == 1
-    assert "Error: RuntimeError: boom" in out
+    assert "Error: RuntimeError" in out
+    assert "boom" not in out
     assert CLOSE in out
     assert waits.seen == [None]
+
+
+def test_popup_unexpected_error_never_prints_its_message(world, monkeypatch, capsys, keys, waits):
+    _fake_add_here(monkeypatch, RuntimeError("sk-leak-123"))
+
+    code = _popup(monkeypatch, world.folder)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "sk-leak-123" not in captured.out
+    assert "sk-leak-123" not in captured.err
+    assert "Error: RuntimeError" in captured.out + captured.err
+    assert CLOSE in captured.out
+    assert waits.seen == [None]
+
+
+def test_popup_os_error_shows_the_reason_and_file_but_not_the_args(world, monkeypatch, capsys, keys, waits):
+    _fake_add_here(monkeypatch, PermissionError(13, "Permission denied", "C:/proj/.env"))
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = _text(capsys)
+    assert code == 1
+    assert "Error: PermissionError" in out
+    assert "Permission denied" in out
+    assert "C:/proj/.env" in out
+    assert CLOSE in out
+
+
+# -- keys typed while the window was busy, pasted extras ------------------------------------
+
+
+def test_popup_buffered_key_does_not_close_the_error_pause(world, monkeypatch, capsys, keys):
+    _fake_add_here(monkeypatch, RuntimeError("boom"))
+    keys.buffered("q")
+    keys.type("z")
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 1
+    assert keys.queue == []
+    assert CLOSE in capsys.readouterr().out
+
+
+def test_popup_buffered_key_does_not_close_the_countdown(world, monkeypatch, capsys, keys):
+    keys.type("MY_TOKEN\r", SECRET + "\r", "y\r")
+    keys.buffered("q")
+    keys.idle()
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Closing in 5 s. Press any key to keep it open." in out
+    assert CLOSE not in out
+    assert keys.queue == []
+
+
+def test_popup_pasted_extra_lines_at_the_value_prompt_are_discarded(world, monkeypatch, capsys, keys, waits):
+    keys.type("MY_TOKEN\r")
+    keys.paste(SECRET + "\r", "def\r")
+    keys.type("y\r")
+    waits.answers = [False]
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = _text(capsys)
+    assert code == 0
+    assert "Extra pasted text was discarded." in out
+    assert "def" not in out
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+    assert not keys.starved
+
+
+def test_popup_no_extra_pasted_message_when_nothing_was_left_over(world, monkeypatch, capsys, keys, waits):
+    keys.type("MY_TOKEN\r", SECRET + "\r", "y\r")
+    waits.answers = [False]
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "Extra pasted text" not in _text(capsys)
+
+
+# -- Ctrl+C while counting down or paused ---------------------------------------------------
+
+
+def test_popup_ctrl_c_during_the_countdown_after_a_save_exits_0(world, monkeypatch, capsys, keys, waits):
+    keys.type("MY_TOKEN\r", SECRET + "\r", "y\r")
+    waits.answers = [KeyboardInterrupt()]
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+
+
+def test_popup_ctrl_c_in_the_pause_after_a_save_exits_0(world, monkeypatch, capsys, keys, waits):
+    keys.type("MY_TOKEN\r", SECRET + "\r", "y\r")
+    waits.answers = [True, KeyboardInterrupt()]
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 0
+    assert waits.seen == [5, None]
+
+
+def test_popup_ctrl_c_in_the_error_pause_keeps_the_failing_code(world, monkeypatch, capsys, keys, waits):
+    _fake_add_here(monkeypatch, RuntimeError("boom"))
+    waits.answers = [KeyboardInterrupt()]
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 1
 
 
 @pytest.mark.parametrize("outcome", [False, None])
@@ -363,10 +501,14 @@ def test_popup_wrong_password_retries(world, monkeypatch, capsys, keys, waits):
 
     code = _popup(monkeypatch, world.folder)
 
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    out = captured.out
     assert code == 0
     assert out.count("Wrong master password. Try again.") == 2
     assert "Master password: " in out
+    for typed in ("wrong-one", "wrong-two", PASSWORD):
+        assert typed not in captured.out
+        assert typed not in captured.err
     assert f"MY_TOKEN={SECRET}" in (world.read() or "")
 
 

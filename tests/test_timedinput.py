@@ -79,6 +79,51 @@ def test_wait_any_key_false_on_timeout(keys):
     assert ti.wait_any_key(5) is False
 
 
+def _feed(monkeypatch, items):
+    queue = list(items)
+    deadlines = []
+
+    def fake(deadline):
+        deadlines.append(deadline)
+        return queue.pop(0)
+
+    monkeypatch.setattr(ti, "_next_key", fake)
+    return queue, deadlines
+
+
+def test_flush_keys_discards_pending_keys_and_counts_them(monkeypatch):
+    queue, deadlines = _feed(monkeypatch, ["a", "b", "\r", None])
+    clock = iter([50.0, 60.0, 70.0, 80.0])
+    monkeypatch.setattr(ti.time, "monotonic", lambda: next(clock))
+    assert ti.flush_keys() == 3
+    assert queue == []
+    assert deadlines == [50.0, 60.0, 70.0, 80.0]
+
+
+def test_flush_keys_with_nothing_pending_returns_0(monkeypatch):
+    _feed(monkeypatch, [None])
+    assert ti.flush_keys() == 0
+
+
+def test_wait_any_key_consumes_the_scan_code_of_an_arrow_key(monkeypatch):
+    queue, deadlines = _feed(monkeypatch, ["\xe0", "H"])
+    assert ti.wait_any_key(5) is True
+    assert queue == []
+    assert len(deadlines) == 2 and all(deadline is not None for deadline in deadlines)
+
+
+def test_wait_any_key_consumes_the_scan_code_of_a_function_key(monkeypatch):
+    queue, _ = _feed(monkeypatch, ["\x00", ";"])
+    assert ti.wait_any_key(None) is True
+    assert queue == []
+
+
+def test_wait_any_key_prefix_without_a_scan_code_still_counts_as_a_key(monkeypatch):
+    queue, _ = _feed(monkeypatch, ["\xe0", None])
+    assert ti.wait_any_key(5) is True
+    assert queue == []
+
+
 def test_deadline_resets_on_each_key(monkeypatch):
     clock = iter([100.0, 200.0, 300.0])
     monkeypatch.setattr(ti.time, "monotonic", lambda: next(clock))
