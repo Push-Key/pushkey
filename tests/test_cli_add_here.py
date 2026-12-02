@@ -625,7 +625,7 @@ def test_here_subfolder_choice_line_shows_the_file_option(world, monkeypatch, ca
     assert f"WEB_KEY={SECRET}" in (world.read("web/.env.dev") or "")
 
 
-@pytest.mark.parametrize("spelling", ["./web/.env", "web\.env"])
+@pytest.mark.parametrize("spelling", ["./web/.env", r"web\.env"])
 def test_here_unnormalised_file_option_label_and_names_share_one_folder(world, monkeypatch, capsys, spelling):
     web = _web_folder(world)
     _write_template(world.folder, "ROOT_ONLY", template=".env.sample")
