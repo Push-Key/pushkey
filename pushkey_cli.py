@@ -27,6 +27,7 @@ from pushkey_crypto import generate_recovery_code, log_event
 import pushkey_connect as _pc
 import pushkey_connect_migrate as _pcm
 import pushkey_projectfs as _pfs
+import pushkey_timedinput as _td
 import pushkey_winmenu as _wm
 from pushkey_providers import PROVIDERS, detect_provider, days_since, health_status
 from pushkey_vault import (
@@ -365,6 +366,19 @@ class _PlainPrompts:
 _PROMPTS = _PlainPrompts()
 
 
+class _TimedPrompts:
+    """The prompts of ``add --here --popup``: hidden or visible, each given up after ``timeout`` idle seconds."""
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+
+    def secret(self, prompt):
+        return _td.read_line(prompt, hidden=True, timeout=self.timeout)
+
+    def line(self, prompt):
+        return _td.read_line(prompt, hidden=False, timeout=self.timeout)
+
+
 def _get_password(args):
     pw = os.environ.get("PUSHKEY_MASTER") or getattr(args, "password", None)
     if pw:
@@ -467,18 +481,25 @@ def _after_master_unlock(vault, password, vault_key):
     _print_connect_notice()
 
 
-def _open_vault(args):
+def _open_vault(args, tries: int = 1):
     token = _get_agent_token(args)
     if token:
         return _open_vault_with_token(token)
-    password = _get_password(args)
-    if password.startswith("pk_agent_"):
-        return _open_vault_with_token(password)
-    _s.ensure_vault_dir()
-    vault, vault_key = load_vault(password)
-    if vault is None:
-        print("Error: wrong master password", file=sys.stderr)
-        sys.exit(EXIT_AUTH)
+    prompted = not (os.environ.get("PUSHKEY_MASTER") or getattr(args, "password", None))
+    attempt = 1
+    while True:
+        password = _get_password(args)
+        if password.startswith("pk_agent_"):
+            return _open_vault_with_token(password)
+        _s.ensure_vault_dir()
+        vault, vault_key = load_vault(password)
+        if vault is not None:
+            break
+        if not prompted or attempt >= tries:
+            print("Error: wrong master password", file=sys.stderr)
+            sys.exit(EXIT_AUTH)
+        print("Wrong master password. Try again.")
+        attempt += 1
     _after_master_unlock(vault, password, vault_key)
     return vault, password, vault_key, None
 
@@ -1708,6 +1729,63 @@ def _check_add_usage(parser, args):
             parser.error(f"{option} needs --here")
 
 
+_POPUP_IDLE_SECONDS = 120
+_POPUP_CLOSE_SECONDS = 5
+_POPUP_PRESS_KEY = "Press any key to close."
+
+
+def _popup_seconds(n):
+    """A seconds count as the popup prints it: 120, 5, 2.5 (no trailing ``.0``)."""
+    return str(int(n)) if float(n).is_integer() else str(n)
+
+
+def _run_popup(args, body):
+    """Run ``body`` the way the Explorer window needs it: idle limit, closing countdown, pause on trouble.
+
+    ``body`` does the whole ``add --here`` run and returns True only when the value was saved
+    to the env file. Exits with the run's code; without a console it just returns ``body()``.
+    """
+    global _PROMPTS
+    if not _td.available():
+        print("--popup needs a Windows console; running without timers.")
+        return body()
+    previous = _PROMPTS
+    _PROMPTS = _TimedPrompts(args.idle_timeout or _POPUP_IDLE_SECONDS)
+    saved = False
+    code = EXIT_ERROR
+    pause = True
+    try:
+        saved = body() is True
+        code = EXIT_OK if saved else EXIT_ERROR
+    except _td.InputTimeout as stop:
+        print()
+        print(f"No input for {_popup_seconds(stop.seconds)} s. Nothing was saved. Closing.")
+        pause = False
+    except (_td.InputCancelled, KeyboardInterrupt):
+        print()
+        print("Cancelled.")
+    except SystemExit as stop:
+        if isinstance(stop.code, int):
+            code = stop.code or EXIT_ERROR
+        else:
+            if stop.code is not None:
+                print(stop.code, file=sys.stderr)
+            code = EXIT_ERROR
+    except Exception as error:
+        print(f"Error: {type(error).__name__}: {error}", file=sys.stderr)
+    finally:
+        _PROMPTS = previous
+    if saved:
+        print(f"Closing in {_POPUP_CLOSE_SECONDS} s. Press any key to keep it open.")
+        if _td.wait_any_key(_POPUP_CLOSE_SECONDS):
+            print(_POPUP_PRESS_KEY)
+            _td.wait_any_key(None)
+    elif pause:
+        print(_POPUP_PRESS_KEY)
+        _td.wait_any_key(None)
+    sys.exit(code)
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--local-api-server":
         from pushkey_local_api import run_server
@@ -1733,6 +1811,15 @@ def main():
 
     if args.command == "add":
         _check_add_usage(parser, args)
+        if args.here and args.popup:
+            def body():
+                args.here_plan = _here_resolve(args)
+                vault, password, vault_key, scopes = _open_vault(args, tries=3)
+                _require_command_scope(args.command, scopes, args)
+                return _run_command(args, vault, password, vault_key, scopes)
+
+            _run_popup(args, body)
+            return
         if args.here:
             args.here_plan = _here_resolve(args)
 
