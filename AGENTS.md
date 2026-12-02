@@ -34,6 +34,12 @@ python pushkey.py
 # Run CLI
 python pushkey_cli.py --help
 
+# Add a key for a folder (finds the project, asks for the value hidden, shows what it writes)
+pushkey add --here [--folder PATH]
+
+# Windows Explorer right-click entry "Add key with Pushkey" (HKCU, no vault unlock; --force from a .worktrees checkout)
+pushkey menu install|remove|status
+
 # Run all tests (335 collected; current Windows baseline: 334 passed, 1 skipped)
 pytest
 
@@ -232,7 +238,7 @@ PushkeyApp
   transparent PIL image at requested size.
 - Public API: `load_icon(name, size, color)` → PIL Image (cached per name+size+color).
 - `pushkey.py` wraps it in `icon(name, size, color)` → `CTkImage` (also cached).
-- **PyInstaller MUST be told about it via `--hidden-import`** because the import is wrapped in a try/except for dev resilience. All 6 original submodules (`pushkey_shared`, `pushkey_crypto`, `pushkey_vault`, `pushkey_tiers`, `pushkey_providers`, `pushkey_icons`) are wired in `build_exe.py`, and so are the newer ones (`pushkey_env`, `pushkey_locking`, `pushkey_health`, `pushkey_projectfs`, `pushkey_connect`, `pushkey_connect_migrate`). A new module must also be added to `py-modules` in `pyproject.toml` and to `hiddenimports` in `Pushkey.spec` (the spec currently lacks `pushkey_locking` and `pushkey_health`).
+- **PyInstaller MUST be told about it via `--hidden-import`** because the import is wrapped in a try/except for dev resilience. All 6 original submodules (`pushkey_shared`, `pushkey_crypto`, `pushkey_vault`, `pushkey_tiers`, `pushkey_providers`, `pushkey_icons`) are wired in `build_exe.py`, and so are the newer ones (`pushkey_env`, `pushkey_locking`, `pushkey_health`, `pushkey_projectfs`, `pushkey_connect`, `pushkey_connect_migrate`, `pushkey_timedinput`, `pushkey_winmenu`). A new module must also be added to `py-modules` in `pyproject.toml` and to `hiddenimports` in `Pushkey.spec` (the spec currently lacks `pushkey_locking` and `pushkey_health`).
 
 **Theme switching** (`AppFrame._toggle_theme` → `_apply_theme_inplace`)
 - Does NOT destroy + rebuild AppFrame (that was the old slowdown). Instead it
@@ -282,6 +288,8 @@ PushkeyApp
 | `pushkey_icons.py` | 27 Lucide-style PIL icons, `load_icon(name, size, color)` |
 | `pushkey_cli.py` | Standalone CLI, no tkinter. Entry point: `pushkey` (pip) or `pushkey-cli.exe` |
 | `pushkey_cloud_api.py` | FastAPI sync backend, zero-knowledge vault storage |
+| `pushkey_timedinput.py` | Timed hidden console input for the `add --here --popup` window (key by key, deadline restarts on each key) |
+| `pushkey_winmenu.py` | Explorer "Add key with Pushkey" menu entry: HKCU registry (`Software\Classes\Directory\shell` and `...\Directory\Background\shell`), behind `pushkey menu` |
 
 ### Subdirectory Submodules
 
@@ -323,3 +331,8 @@ Test files:
 | `test_cli.py` | CLI commands (26 tests) |
 | `test_tiers.py` | License, tier gates, heartbeat (23 tests) |
 | `test_ui_helpers.py` | `_log_line_age_days` |
+| `test_timedinput.py` | Timed hidden console input (keys, deadline, Ctrl+C) |
+| `test_connect_here.py` | Connect helpers for a folder: nearest project, target file, names to fill |
+| `test_cli_add_here.py` | `pushkey add --here`: project lookup, name choice, already-in-vault choices |
+| `test_cli_popup.py` | `--popup` window behaviour: timed prompts, closing countdown, pause, nothing saved on timeout |
+| `test_winmenu.py` | Explorer menu entry: command line, install/remove/status, `.worktrees` refusal (fake registry) |

@@ -100,6 +100,29 @@ python pushkey.py
 > [!TIP]
 > Set `PUSHKEY_MASTER` in your shell profile to skip the password prompt in scripts. Use a separate service account password, never your personal master password.
 
+### Add a key from a folder
+
+```bash
+# Work out the project for a folder, then add a key to it (current folder unless --folder)
+pushkey add --here [--folder PATH]
+# → Finds the registered project the folder belongs to (or offers to register it), lists names
+#   from .env.example that are not filled in yet, asks for the value (hidden), shows exactly what
+#   it will write, and saves only after you confirm.
+
+# Windows only: put "Add key with Pushkey" in File Explorer's folder right-click menu
+pushkey menu install
+pushkey menu status
+pushkey menu remove
+```
+
+Right-click a project folder (or empty space inside it) and choose **Add key with Pushkey**. On Windows 11 it is under **Show more options**. A console window opens and asks for the master password every time. The value is typed hidden and never goes on the command line; the menu command carries only the folder path. The window closes after 5 s on success, waits for a key press on an error, and gives up with nothing saved after 2 minutes without typing.
+
+> [!NOTE]
+> `pushkey menu install` stops when run from a `.worktrees` checkout, because removing that checkout would break the menu. Add `--force` to install anyway. `pushkey menu` does not unlock the vault, and it is Windows only.
+
+> [!NOTE]
+> Registering a new folder needs the master password. An agent token cannot register new folders.
+
 ### Upgrading from an earlier version
 
 The first time you unlock with your master password (desktop app or CLI), Pushkey makes a one-time move: the desktop app's named projects become entries in the shared project list (keyed by folder path, used by the desktop, CLI, web app and MCP server), and every key-to-project assignment becomes an explicit connection to `.env` with the key's name as the variable. The old entries stay in `config.json` under `projects_legacy`, running it twice changes nothing, and projects over your plan limit are not removed. A one-time notice in the desktop and web app lists anything that could not be moved; `pushkey project dismiss-notice` hides it.
@@ -114,6 +137,9 @@ The first time you unlock with your master password (desktop app or CLI), Pushke
 ├────────────┬────────────────────┬───────────────────────────────┤
 │  add       │ <NAME> [VALUE]     │ Store a key (--project to     │
 │            │                    │ connect it at the same time)  │
+│  add --here│ [--folder PATH]    │ Add a key from a folder       │
+│  menu      │ <action>           │ Explorer menu entry: install, │
+│            │                    │ remove, status (Windows only) │
 │  connect   │ <NAME> --project P │ Connect a key to a project    │
 │            │                    │ file (--file, --as)           │
 │  where     │ <NAME>             │ Where a key is connected and  │
