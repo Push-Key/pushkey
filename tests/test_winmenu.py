@@ -367,8 +367,25 @@ def test_cli_menu_install_rolls_back_when_a_write_fails(monkeypatch, menu_env, c
 
     monkeypatch.setattr(menu_env, "set_value", flaky)
     assert _main(monkeypatch, "menu", "install") == 1
-    assert "registry is locked" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "registry is locked" in err
+    assert "pushkey menu install" in err  # tells the user the entry is gone and how to restore it
     assert menu_env.values == {}
+
+
+def test_cli_menu_install_reports_both_errors_when_rollback_fails(monkeypatch, menu_env, capsys):
+    def locked(key, name, value):
+        raise OSError("registry is locked")
+
+    def stuck(key):
+        raise OSError("cannot delete key")
+
+    monkeypatch.setattr(menu_env, "set_value", locked)
+    monkeypatch.setattr(menu_env, "delete_tree", stuck)
+    assert _main(monkeypatch, "menu", "install") == 1
+    err = capsys.readouterr().err
+    assert "registry is locked" in err
+    assert "cannot delete key" in err
 
 
 def test_menu_is_listed_for_completion_and_has_no_scope():

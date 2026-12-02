@@ -1372,8 +1372,12 @@ def cmd_menu(args):
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(EXIT_USAGE)
         except OSError as exc:
-            _wm.remove(registry)
             print(f"Error: could not write the Explorer menu entry: {exc}", file=sys.stderr)
+            try:
+                _wm.remove(registry)
+            except OSError as undo_exc:
+                print(f"Error: could not remove the half-written entry: {undo_exc}", file=sys.stderr)
+            print("The Explorer menu entry is not installed now; run `pushkey menu install` again.", file=sys.stderr)
             sys.exit(EXIT_ERROR)
         for which, key in _wm.MENU_KEYS.items():
             command = _wm.menu_command(_wm.PLACEHOLDERS[which], executable=executable, script=script)
