@@ -17,8 +17,10 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 import pushkey_shared as _s
 from pushkey_crypto import generate_recovery_code, log_event
@@ -349,12 +351,25 @@ def _pre_unlock_shell(args) -> None:
         has_vault = _s.VAULT_FILE.exists()
         print()
 
+class _PlainPrompts:
+    """The prompts every command asks through: plain getpass and input, looked up at call time."""
+
+    def secret(self, prompt):
+        return getpass.getpass(prompt)
+
+    def line(self, prompt):
+        return input(prompt)
+
+
+_PROMPTS = _PlainPrompts()
+
+
 def _get_password(args):
     pw = os.environ.get("PUSHKEY_MASTER") or getattr(args, "password", None)
     if pw:
         return pw
     try:
-        return getpass.getpass("Master password: ")
+        return _PROMPTS.secret("Master password: ")
     except (EOFError, KeyboardInterrupt):
         print("Aborted.", file=sys.stderr)
         sys.exit(1)
@@ -512,7 +527,7 @@ def _scopes_needed(command, args=None):
     needed = _COMMAND_SCOPES.get(command)
     if needed is None:
         return None
-    if command == "add" and getattr(args, "project", None):
+    if command == "add" and (getattr(args, "project", None) or getattr(args, "here", False)):
         return ("write", "inject")
     if command == "inject" and getattr(args, "all", False):
         return _MASTER_ONLY
@@ -685,7 +700,15 @@ def _connections_of(entry):
 
 def _ask_yes(prompt):
     try:
-        return input(prompt).strip().lower() == "y"
+        return _PROMPTS.line(prompt).strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def _ask_yes_default_yes(prompt):
+    try:
+        return _PROMPTS.line(prompt).strip().lower() in ("", "y")
     except (EOFError, KeyboardInterrupt):
         print()
         return False
@@ -768,6 +791,167 @@ def _connect_flow(args, vault, password, vault_key, name, value=None, notes=""):
     except _CORE_ERRORS as error:
         _connect_error_exit(error)
     _print_connect_result(result)
+    return result
+
+
+def _clean_folder_arg(raw):
+    """The folder as Explorer hands it over: ``"D:\\"`` arrives as ``D:"`` (the quote was escaped)."""
+    path = raw[:-1] if raw.endswith('"') else raw
+    if re.fullmatch(r"[A-Za-z]:", path):
+        return path + "\\"
+    return path
+
+
+@dataclass
+class _HerePlan:
+    folder: str
+    project: Optional[str]
+    sub: str
+    register: bool
+    deferred: bool
+
+
+def _refuse_registering(folder):
+    print(
+        f'Registering a folder needs the master password. Run: pushkey project add "{folder}"',
+        file=sys.stderr,
+    )
+    sys.exit(EXIT_AUTH)
+
+
+def _here_decide(args, config, folder, token):
+    """Spec 5.2 step 2: which project the folder belongs to, asking what must be asked."""
+    folder_name = Path(folder).name or folder
+    found = _pc.nearest_registered(config, folder)
+    if found is None:
+        print("This folder isn't a Pushkey project yet.")
+        if token:
+            _refuse_registering(folder)
+        if not _ask_yes_default_yes(f'Register it as "{folder_name}"? [Y/n] '):
+            print("Cancelled.")
+            sys.exit(EXIT_ERROR)
+        return _HerePlan(folder, folder, "", True, False)
+    project, sub = found
+    name = _project_label(config, project)
+    if not sub:
+        print(f"Project  {name}")
+        return _HerePlan(folder, project, "", False, False)
+    file = _pc.default_target_file(config, project, folder)
+    print(f"This is inside project {name}.")
+    print(f"  1  Save to {name} ({file})")
+    print(f"  2  Make {folder_name} its own project")
+    while True:
+        try:
+            answer = _PROMPTS.line("Choose [1]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print("Cancelled.")
+            sys.exit(EXIT_ERROR)
+        if answer in ("", "1"):
+            return _HerePlan(folder, project, sub, False, False)
+        if answer == "2":
+            if token:
+                _refuse_registering(folder)
+            return _HerePlan(folder, folder, "", True, False)
+        print("Enter 1 or 2.")
+
+
+def _here_resolve(args):
+    """Header and project lookup for ``add --here``; runs before the vault is unlocked."""
+    raw = getattr(args, "folder", None)
+    raw = _clean_folder_arg(raw) if raw else os.getcwd()
+    try:
+        folder = _pfs.canonical_project_path(os.path.abspath(os.path.expanduser(raw)))
+    except _pfs.ProjectPathError as error:
+        _connect_error_exit(error)
+    print(f"Folder   {folder}")
+    try:
+        config = _connect_config()
+    except _CORE_ERRORS as error:
+        if isinstance(error, _pc.ConnectError) and error.code == "migration_pending":
+            return _HerePlan(folder, None, "", False, True)
+        _connect_error_exit(error)
+    return _here_decide(args, config, folder, bool(_get_agent_token(args)))
+
+
+def _pick_name(vault, project, file):
+    names = _pc.names_to_fill(vault, project, file)
+    if names:
+        folder = Path(project, *file.split("/")[:-1])
+        templates = [t for t in _pc._TEMPLATE_FILES if (folder / t).is_file()] or [_pc._TEMPLATE_FILES[0]]
+        print(f"Not filled in yet (from {', '.join(templates)}):")
+        for number, name in enumerate(names, 1):
+            print(f"  {number}  {name}")
+        prompt = "Key name [1]: "
+    else:
+        prompt = "Key name: "
+    try:
+        answer = _PROMPTS.line(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("Aborted.", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+    if not answer:
+        if names:
+            return names[0]
+        print("Error: the key name cannot be empty", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    if names and answer.isascii() and answer.isdigit() and 1 <= int(answer) <= len(names):
+        return names[int(answer) - 1]
+    return answer
+
+
+def _ask_value(name):
+    """The hidden value of a new key; an empty one is an error."""
+    try:
+        value = _PROMPTS.secret(f"Value for {name} (hidden): ")
+    except (EOFError, KeyboardInterrupt):
+        print("Aborted.", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+    if not value:
+        print("Error: the value cannot be empty", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    return value
+
+
+def _add_here(args, vault, password, vault_key, scopes):
+    """``add --here``: spec 5.2 steps 2 (when deferred) and 4-9. True when the env file holds the value."""
+    plan = getattr(args, "here_plan", None) or _here_resolve(args)
+    if plan.deferred:
+        try:
+            config = _connect_config()
+        except _CORE_ERRORS as error:
+            _connect_error_exit(error)
+        plan = _here_decide(args, config, plan.folder, scopes is not None)
+        args.here_plan = plan
+    project = plan.project
+    if plan.register:
+        if scopes is not None:
+            _refuse_registering(plan.folder)
+        try:
+            project, _record = _pc.register_project(plan.folder)
+        except _CORE_ERRORS as error:
+            _connect_error_exit(error)
+    try:
+        config = _connect_config()
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
+    if plan.register:
+        print(f"Project  {_project_label(config, project)}")
+    file = getattr(args, "file", None) or _pc.default_target_file(config, project, plan.folder)
+    typed = (args.name or _pick_name(vault, project, file)).strip()
+    if not typed:
+        print("Error: the key name cannot be empty", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    key = typed.upper()
+    if key in vault:
+        print(f"Error: '{key}' already exists. Use 'rotate' to update.", file=sys.stderr)
+        return False
+    value = _ask_value(key)
+    args.project = project
+    args.file = file
+    args.as_var = typed if typed != key else None
+    result = _connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
+    return bool(result is not None and result.written)
 
 
 def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
@@ -823,21 +1007,16 @@ def _commit_rotation(vault, password, vault_key, name, new_value):
     return saved.health_warning
 
 
-def cmd_add(args, vault, password, vault_key=None):
+def cmd_add(args, vault, password, vault_key=None, scopes=None):
+    if getattr(args, "here", False):
+        return _add_here(args, vault, password, vault_key, scopes)
     name = args.name.upper()
     if name in vault:
         print(f"Error: '{name}' already exists. Use 'rotate' to update.", file=sys.stderr)
         sys.exit(EXIT_USAGE)
     value = args.value
     if value is None:
-        try:
-            value = getpass.getpass(f"Value for {name} (hidden): ")
-        except (EOFError, KeyboardInterrupt):
-            print("Aborted.", file=sys.stderr)
-            sys.exit(EXIT_ERROR)
-        if not value:
-            print("Error: the value cannot be empty", file=sys.stderr)
-            sys.exit(EXIT_USAGE)
+        value = _ask_value(name)
     if getattr(args, "project", None):
         return _connect_flow(args, vault, password, vault_key, name, value=value, notes=args.notes or "")
     provider = detect_provider(name, value)
@@ -1241,9 +1420,13 @@ def _build_parser():
         "add", help="Add a new key (optionally connect it to a project)",
         epilog="Omit VALUE to be prompted (hidden).",
     )
-    p_add.add_argument("name", help="Key name, e.g. OPENAI_API_KEY")
+    p_add.add_argument("name", nargs="?", default=None, help="Key name, e.g. OPENAI_API_KEY (optional with --here)")
     p_add.add_argument("value", nargs="?", default=None, help="Key value (omit to be prompted, hidden)")
     p_add.add_argument("--notes", help="Optional notes")
+    p_add.add_argument("--here", action="store_true", help="Add a key for a folder (from a folder window)")
+    p_add.add_argument("--folder", metavar="PATH", help="The folder for --here (default: the current directory)")
+    p_add.add_argument("--popup", action="store_true", help="Window behaviour for the Explorer menu (with --here)")
+    p_add.add_argument("--idle-timeout", type=int, default=None, metavar="SECONDS", help="Seconds per prompt (with --here)")
     _add_connect_options(p_add)
 
     p_connect = sub.add_parser("connect", help="Connect an existing key to a variable in a project's env file")
@@ -1327,10 +1510,30 @@ def _run_command(args, vault, password, vault_key, scopes):
         "project": cmd_project,
     }
     handler = handlers[args.command]
-    if args.command == "rotate":
-        handler(args, vault, password, vault_key, scopes=scopes)
-    else:
-        handler(args, vault, password, vault_key)
+    if args.command in ("rotate", "add"):
+        return handler(args, vault, password, vault_key, scopes=scopes)
+    return handler(args, vault, password, vault_key)
+
+
+def _check_add_usage(parser, args):
+    """The ``add`` option rules argparse cannot state; exits 2 through ``parser.error``."""
+    if args.command != "add":
+        return
+    if args.here:
+        if args.project:
+            parser.error("--here cannot be combined with --project")
+        if args.value is not None:
+            parser.error("--here never takes a value on the command line")
+        return
+    if args.name is None:
+        parser.error("NAME is required unless --here is given")
+    for option, given in (
+        ("--folder", args.folder is not None),
+        ("--popup", args.popup),
+        ("--idle-timeout", args.idle_timeout is not None),
+    ):
+        if given:
+            parser.error(f"{option} needs --here")
 
 
 def main():
@@ -1352,6 +1555,11 @@ def main():
 
     if args.command == "completion":
         return cmd_completion(args)
+
+    if args.command == "add":
+        _check_add_usage(parser, args)
+        if args.here:
+            args.here_plan = _here_resolve(args)
 
     vault, password, vault_key, scopes = _open_vault(args)
     _require_command_scope(args.command, scopes, args)
@@ -2123,7 +2331,12 @@ _SHELL_DELEGATED = frozenset({"connect", "where", "sync", "set-backup", "import"
 def _shell_delegate(cmd, rest, vault, password, vault_key, scopes):
     """Run a CLI command from the shell; its argument errors and exits end only that command."""
     try:
-        args = _build_parser().parse_args([cmd, *rest])
+        parser = _build_parser()
+        args = parser.parse_args([cmd, *rest])
+        if args.command == "add" and args.here:
+            print(f"{C_RED}add --here runs from a folder window, not inside the shell.{C_RESET}")
+            return
+        _check_add_usage(parser, args)
         # The raw words were gated cheaply already; the parsed args decide what really runs
         # (``--opt=value`` and the like), exactly as the one-shot CLI gates them.
         problem = _scope_problem(args.command, _scopes_needed(args.command, args), scopes)

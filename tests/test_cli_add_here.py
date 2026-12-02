@@ -1,0 +1,558 @@
+"""`pushkey add --here`: a new key for a folder (project lookup, name list, file, value, connect).
+
+Every test runs against a real V3 vault and a registered project folder
+`tmp_path / "acme-web"` (tmp_path itself is the vault directory). Prompts are fed by
+`feed(...)`: `builtins.input` and `getpass.getpass` are patched, and a prompt that runs
+out of answers raises EOFError. Keys carry dummy values. Helpers turn an unexpected
+exception into a failed assertion, so a RED run never reports an error before an assertion.
+"""
+import hashlib
+
+import pytest
+
+import pushkey_agent_tokens as at
+import pushkey_cli as cli
+import pushkey_connect as pc
+import pushkey_crypto
+import pushkey_tiers
+from pushkey_crypto import generate_recovery_code
+from pushkey_vault import load_config, load_vault, save_config, save_vault
+
+PASSWORD = "cli-add-here-password"
+OLD = "old-secret-value"
+SECRET = "s3cret-value-1"
+
+
+def _entry(**extra):
+    entry = {
+        "value": "dummy-value", "created": "2026-01-01", "rotated": None,
+        "provider": "Unknown", "env": "dev", "projects": [], "connections": [], "notes": "",
+    }
+    entry.update(extra)
+    return entry
+
+
+class _World:
+    """A V3 vault with EXISTING (a dummy secret) and one registered project folder."""
+
+    def __init__(self, root):
+        self.root = root
+        self.folder = root / "acme-web"
+        self.folder.mkdir()
+        self.project, _ = pc.register_project(str(self.folder))
+        save_vault(
+            {"EXISTING": _entry(value=OLD)},
+            PASSWORD, recovery_code=generate_recovery_code(),
+        )
+        self.vault, self.vault_key = load_vault(PASSWORD)
+
+    def disk(self):
+        loaded, _ = load_vault(PASSWORD)
+        return loaded
+
+    def refresh(self):
+        self.vault, self.vault_key = load_vault(PASSWORD)
+
+    def put(self, name, **extra):
+        """Add a key straight to the vault file (a key that exists before the CLI runs)."""
+        vault = self.disk()
+        vault[name] = _entry(**extra)
+        save_vault(vault, PASSWORD, vault_key=self.vault_key)
+        self.refresh()
+
+    def token(self, scopes):
+        ok, value, _ = at.create_token("agent", list(scopes), self.vault_key)
+        assert ok, value
+        return value
+
+    def folder_named(self, *parts):
+        """A new, unregistered folder below the vault directory."""
+        path = self.root.joinpath(*parts)
+        path.mkdir(parents=True)
+        return path
+
+    def read(self, relpath=".env", folder=None):
+        path = (folder or self.folder) / relpath
+        return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setenv("PUSHKEY_MASTER", PASSWORD)
+    monkeypatch.delenv("PUSHKEY_AGENT_TOKEN", raising=False)
+    # One SHA-256 instead of Argon2id: nothing here is about the KDF.
+    monkeypatch.setattr(
+        pushkey_crypto, "_derive_key_argon2",  # gitleaks:allow
+        lambda password, salt: hashlib.sha256(salt + password.encode()).digest(),
+    )
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "team")
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: True)
+
+
+@pytest.fixture
+def world(tmp_path):
+    return _World(tmp_path)
+
+
+# -- helpers that keep a RED run on assertions ---------------------------------------
+
+
+def _exit_code(call):
+    """The SystemExit code of `call`, 0 when it returns, `repr(exc)` for any other exception."""
+    try:
+        call()
+    except SystemExit as stop:
+        return stop.code
+    except Exception as exc:  # noqa: BLE001 - reported as a failed assertion by the caller
+        return repr(exc)
+    return 0
+
+
+def _error_of(call):
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001
+        return exc
+    return None
+
+
+def _main(monkeypatch, *argv, token=None):
+    full = ["pushkey"]
+    if token:
+        full += ["--token", token]
+    monkeypatch.setattr(cli.sys, "argv", [*full, *argv])
+    return _exit_code(cli.main)
+
+
+def _here(monkeypatch, folder, *extra, token=None):
+    return _main(monkeypatch, "add", "--here", "--folder", str(folder), *extra, token=token)
+
+
+class _Feed:
+    """The answers for the prompts of one run; what was asked is kept in `lines` and `secrets`."""
+
+    def __init__(self, lines, secrets):
+        self._lines = iter(lines)
+        self._secrets = iter(secrets)
+        self.lines = []
+        self.secrets = []
+
+    def ask_line(self, prompt=""):
+        self.lines.append(prompt)
+        try:
+            return next(self._lines)
+        except StopIteration:
+            raise EOFError from None
+
+    def ask_secret(self, prompt=""):
+        self.secrets.append(prompt)
+        try:
+            return next(self._secrets)
+        except StopIteration:
+            raise EOFError from None
+
+
+def feed(monkeypatch, lines=(), secrets=()):
+    answers = _Feed(lines, secrets)
+    monkeypatch.setattr("builtins.input", answers.ask_line)
+    monkeypatch.setattr(cli.getpass, "getpass", answers.ask_secret)
+    return answers
+
+
+def _shell(monkeypatch, lines, vault, password, vault_key, scopes=None):
+    feed_lines = iter(lines)
+    monkeypatch.setattr(cli, "_setup_readline", lambda v, h: None)
+    monkeypatch.setattr(cli, "_save_history", lambda rl, h: None)
+    monkeypatch.setattr(cli, "_render_dashboard", lambda v: None)
+    monkeypatch.setattr(cli, "_render_stale_warnings", lambda *a, **k: None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(feed_lines))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError()))
+    return _error_of(lambda: cli._run_repl_session(vault, password, vault_key, scopes))
+
+
+def _shell_cmd(world, cmd, rest, scopes, password=None):
+    return _error_of(lambda: cli._handle_repl_command(cmd, rest, world.vault, password, world.vault_key, None, scopes=scopes))
+
+
+def _write_template(folder, *names, template=".env.example"):
+    (folder / template).write_text("".join(f"{name}=\n" for name in names), encoding="utf-8")
+
+
+# -- a folder that is a registered project -----------------------------------------------
+
+
+def test_here_registered_folder_lists_names_and_writes_file(world, monkeypatch, capsys):
+    _write_template(world.folder, "OPENAI_API_KEY")
+    asked = feed(monkeypatch, ["1", "y"], ["sk-abc+/=1"])
+
+    code = _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "OPENAI_API_KEY=sk-abc+/=1" in (world.read() or "")
+    assert "OPENAI_API_KEY" in world.disk()
+    assert "Project  acme-web" in out
+    assert "Save to acme-web" in out
+    assert "Not filled in yet (from .env.example):" in out
+    assert "  1  OPENAI_API_KEY" in out
+    assert asked.lines[0] == "Key name [1]: "
+    assert asked.secrets == ["Value for OPENAI_API_KEY (hidden): "]
+
+
+def test_here_typed_name_when_no_template(world, monkeypatch, capsys):
+    asked = feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+    assert "MY_TOKEN" in world.disk()
+    assert asked.lines[0] == "Key name: "
+    assert "Folder   " + str(world.project) in capsys.readouterr().out
+
+
+def test_here_typed_name_already_in_file_still_previews(world, monkeypatch, capsys):
+    (world.folder / ".env").write_text("MY_TOKEN=old\n", encoding="utf-8")
+    feed(monkeypatch, ["MY_TOKEN", "n"], [SECRET])
+
+    _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert "Save to" in out
+    assert "Cancelled." in out
+    assert (world.read() or "").strip() == "MY_TOKEN=old"
+
+
+def test_here_lowercase_template_name_keeps_var_case(world, monkeypatch):
+    _write_template(world.folder, "openai_key")
+    feed(monkeypatch, ["1", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "OPENAI_KEY" in world.disk()
+    assert f"openai_key={SECRET}" in (world.read() or "").splitlines()
+
+
+def test_here_name_given_on_the_command_line_is_not_asked(world, monkeypatch):
+    asked = feed(monkeypatch, ["y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder, "MY_TOKEN")
+
+    assert code == 0
+    assert asked.lines == ["Confirm? [y/N] "]
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+
+
+def test_here_main_returns_none_so_the_exit_status_is_zero(world, monkeypatch):
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+    monkeypatch.setattr(cli.sys, "argv", ["pushkey", "add", "--here", "--folder", str(world.folder)])
+    outcome = []
+
+    def run():
+        outcome.append(cli.main())
+
+    assert _exit_code(run) == 0
+    assert outcome == [None]
+
+
+def test_here_folder_with_spaces_and_unicode(world, monkeypatch):
+    folder = world.folder_named("My Projects", "caf\u00e9 app")
+    pc.register_project(str(folder))
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read(folder=folder) or "")
+
+
+def test_here_never_prints_the_value(world, monkeypatch, capsys):
+    feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+    assert SECRET not in captured.out + captured.err
+
+
+def test_here_existing_key_name_is_refused_until_the_choices_exist(world, monkeypatch, capsys):
+    before = world.disk()
+    asked = feed(monkeypatch, [], [])
+
+    _here(monkeypatch, world.folder, "existing")
+
+    assert asked.secrets == []
+    assert "Error: 'EXISTING' already exists. Use 'rotate' to update." in capsys.readouterr().err
+    assert world.disk() == before
+
+
+def test_here_empty_value_is_a_usage_error(world, monkeypatch, capsys):
+    before = world.disk()
+    feed(monkeypatch, ["MY_TOKEN"], [""])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "the value cannot be empty" in capsys.readouterr().err
+    assert world.disk() == before
+
+
+# -- a folder that is not registered yet ---------------------------------------------------
+
+
+def test_here_unregistered_folder_registers_on_enter(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    asked = feed(monkeypatch, ["", "X", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "This folder isn't a Pushkey project yet." in out
+    assert asked.lines[0] == 'Register it as "newproj"? [Y/n] '
+    found = pc.nearest_registered(load_config(), str(folder))
+    assert found is not None and found[1] == ""
+    assert f"X={SECRET}" in (world.read(folder=folder) or "")
+
+
+def test_here_unregistered_folder_no_cancels(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    before = world.disk()
+    feed(monkeypatch, ["n"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == cli.EXIT_ERROR
+    assert "Cancelled." in capsys.readouterr().out
+    assert pc.nearest_registered(load_config(), str(folder)) is None
+    assert world.disk() == before
+
+
+# -- a folder inside a registered project --------------------------------------------------
+
+
+def _web_folder(world):
+    web = world.folder / "web"
+    web.mkdir()
+    (web / "vite.config.ts").write_text("export default {}\n", encoding="utf-8")
+    return web
+
+
+def test_here_subfolder_choice_1_writes_subfolder_file(world, monkeypatch, capsys):
+    web = _web_folder(world)
+    asked = feed(monkeypatch, ["1", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "This is inside project acme-web." in out
+    assert "  1  Save to acme-web (web/.env.local)" in out
+    assert "  2  Make web its own project" in out
+    assert asked.lines[0].endswith("[1]: ")
+    assert f"WEB_KEY={SECRET}" in (world.read("web/.env.local") or "")
+    assert pc.nearest_registered(load_config(), str(web)) == (world.project, "web")
+
+
+def test_here_subfolder_enter_means_choice_1(world, monkeypatch):
+    web = _web_folder(world)
+    feed(monkeypatch, ["", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web)
+
+    assert code == 0
+    assert f"WEB_KEY={SECRET}" in (world.read("web/.env.local") or "")
+
+
+def test_here_subfolder_choice_2_registers_subfolder(world, monkeypatch):
+    web = _web_folder(world)
+    feed(monkeypatch, ["2", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web)
+
+    found = pc.nearest_registered(load_config(), str(web))
+    assert code == 0
+    assert found is not None and found[1] == ""
+    assert found[0] != world.project
+    assert f"WEB_KEY={SECRET}" in (world.read(".env.local", folder=web) or "")
+
+
+def test_here_subfolder_choice_2_free_tier_project_limit(world, monkeypatch, capsys):
+    web = _web_folder(world)
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "free")
+    before = world.disk()
+    projects_before = pc.registered_projects(load_config())
+    feed(monkeypatch, ["2", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web)
+
+    assert code == cli.EXIT_USAGE
+    assert "project_limit" in capsys.readouterr().err
+    assert world.disk() == before
+    assert pc.registered_projects(load_config()) == projects_before
+    assert world.read(".env.local", folder=web) is None
+
+
+# -- a store that is not migrated yet ---------------------------------------------------------
+
+
+def test_here_migration_pending_resolves_after_unlock(world, monkeypatch, capsys):
+    save_config({"projects": {"acme": {
+        "path": str(world.folder), "keys": [], "added": "2026-01-02", "target_env": "dev",
+    }}})
+    asked = feed(monkeypatch, ["MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert asked.lines[0] == "Key name: "
+    assert "Project  acme" in out
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+
+
+# -- command line rules ------------------------------------------------------------------------
+
+
+def test_add_without_name_and_without_here_is_a_usage_error(world, monkeypatch, capsys):
+    assert _main(monkeypatch, "add") == 2
+    assert "NAME is required unless --here is given" in capsys.readouterr().err
+
+
+def test_here_with_project_is_a_usage_error(world, monkeypatch, capsys):
+    assert _main(monkeypatch, "add", "--here", "--project", str(world.folder)) == 2
+    assert "--here cannot be combined with --project" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", [["--folder", "X"], ["--popup"], ["--idle-timeout", "5"]])
+def test_here_only_options_without_here_are_usage_errors(world, monkeypatch, capsys, option):
+    assert _main(monkeypatch, "add", "MY_TOKEN", *option) == 2
+    assert f"{option[0]} needs --here" in capsys.readouterr().err
+
+
+def test_here_never_takes_a_value_on_the_command_line(world, monkeypatch, capsys):
+    before = world.disk()
+
+    code = _here(monkeypatch, world.folder, "MY_TOKEN", SECRET)
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "--here never takes a value on the command line" in err
+    assert SECRET not in err
+    assert world.disk() == before
+
+
+def test_add_without_here_still_needs_a_name_in_the_shell(world, monkeypatch, capsys):
+    result = _shell_cmd(world, "add", ["--notes", "x"], None, password=PASSWORD)
+
+    assert result is None, repr(result)
+    assert "NAME is required unless --here is given" in capsys.readouterr().err
+
+
+def test_clean_folder_arg_drive_root():
+    assert cli._clean_folder_arg('D:"') == "D:\\"
+
+
+def test_clean_folder_arg_plain():
+    assert cli._clean_folder_arg(r"C:\a b\c") == r"C:\a b\c"
+
+
+def test_clean_folder_arg_strips_one_trailing_quote():
+    assert cli._clean_folder_arg('C:\\a b\\c"') == r"C:\a b\c"
+
+
+# -- agent tokens ------------------------------------------------------------------------------
+
+
+def test_token_without_inject_cannot_use_here(world, monkeypatch, capsys):
+    token = world.token(["write"])
+    before = world.disk()
+    feed(monkeypatch, [], [])
+
+    code = _here(monkeypatch, world.folder, token=token)
+
+    assert code == cli.EXIT_AUTH
+    assert "'inject'" in capsys.readouterr().err
+    assert world.disk() == before
+
+
+def test_token_cannot_register_via_here(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    token = world.token(["write", "inject"])
+    before = world.disk()
+    config_before = load_config()
+    asked = feed(monkeypatch, ["y", "MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder, token=token)
+
+    assert code == cli.EXIT_AUTH
+    assert 'Registering a folder needs the master password. Run: pushkey project add "' in capsys.readouterr().err
+    assert asked.lines == [] and asked.secrets == []
+    assert load_config() == config_before
+    assert world.disk() == before
+    assert world.read(folder=folder) is None
+
+
+def test_token_cannot_register_subfolder_via_choice_2(world, monkeypatch, capsys):
+    web = _web_folder(world)
+    token = world.token(["write", "inject"])
+    before = world.disk()
+    config_before = load_config()
+    asked = feed(monkeypatch, ["2", "WEB_KEY", "y"], [SECRET])
+
+    code = _here(monkeypatch, web, token=token)
+
+    assert code == cli.EXIT_AUTH
+    assert "Registering a folder needs the master password." in capsys.readouterr().err
+    assert len(asked.lines) == 1 and asked.secrets == []
+    assert pc.nearest_registered(load_config(), str(web)) == (world.project, "web")
+    assert load_config() == config_before
+    assert world.disk() == before
+
+
+def test_token_typed_at_the_password_prompt_cannot_register(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    token = world.token(["write", "inject"])
+    monkeypatch.delenv("PUSHKEY_MASTER")
+    before = world.disk()
+    config_before = load_config()
+    asked = feed(monkeypatch, ["", "MY_TOKEN", "y"], [token, SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == cli.EXIT_AUTH
+    assert "Registering a folder needs the master password." in capsys.readouterr().err
+    assert asked.secrets == ["Master password: "]
+    assert load_config() == config_before
+    assert world.disk() == before
+
+
+def test_token_can_save_to_registered_project(world, monkeypatch):
+    token = world.token(["write", "inject"])
+    feed(monkeypatch, ["MY_TOKEN", "y"], ["v1"])
+
+    code = _here(monkeypatch, world.folder, token=token)
+
+    assert code == 0
+    assert "MY_TOKEN=v1" in (world.read() or "")
+
+
+# -- the shell ---------------------------------------------------------------------------------
+
+
+def test_shell_refuses_add_here(world, monkeypatch, capsys):
+    before = world.disk()
+
+    error = _shell(
+        monkeypatch, [f'add --here --folder "{world.folder}"', "exit"],
+        world.vault, PASSWORD, world.vault_key,
+    )
+
+    captured = capsys.readouterr()
+    assert error is None, repr(error)
+    assert "add --here runs from a folder window, not inside the shell." in captured.out + captured.err
+    assert world.read() is None
+    assert world.disk() == before
