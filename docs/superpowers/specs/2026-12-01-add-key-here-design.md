@@ -131,14 +131,24 @@ Where the logic lives
 
 ### 5.1 Command line
 
-`pushkey add [NAME] [VALUE] --here [FOLDER] [--popup] [--idle-timeout SECONDS]`
+`pushkey add [NAME] [VALUE] --here [--folder PATH] [--popup] [--idle-timeout SECONDS]`
 
-- `--here [FOLDER]`: work for this folder (default: the current directory). Cannot be
-  combined with `--project`. `NAME` is optional only with `--here`.
+- `--here`: a plain flag: work for a folder instead of a named project. The folder is
+  `--folder PATH`, else the current directory. (An option with an optional argument
+  would swallow `NAME`; `pushkey add --here OPENAI_API_KEY` must read the name as a name.)
+  Cannot be combined with `--project`. `NAME` is optional only with `--here`.
+- `--here` needs the same scopes as `add --project` (write and inject): extend
+  `_scopes_needed` (`pushkey_cli.py:504`) the same way. It is a command-line mode only;
+  the interactive shell does not get it (non-goal).
 - `--popup`: window behaviour for the menu: timed prompts (G6), the closing countdown and
   pause (G7). Windows only; elsewhere it prints one line and runs without timers.
 - `--idle-timeout`: seconds per prompt, default 120 with `--popup`.
-- The menu runs `add --here "<folder>" --popup`. The command line never holds a value.
+- The menu runs `add --here --folder "<folder>" --popup`. The command line never holds a
+  value.
+- Under `--popup` one wrapper around the whole run, unlock included, catches
+  `SystemExit` and unexpected exceptions so every exit path reaches the end-of-run step
+  (5.2 step 10). `_connect_error_exit` and the wrong-password exit call `sys.exit`
+  directly (`pushkey_cli.py:631`, `:465`), so the wrapper has to sit in `main()`.
 
 ### 5.2 Order of steps in the window
 
@@ -146,18 +156,32 @@ Where the logic lives
 2. Find the project, before unlocking (the config does not need the password):
    - the folder is registered: `Project  <name>`;
    - a parent folder is registered: `This is inside project <name>.` then
-     `1  Save to <name> (<file>)` / `2  Make <folder name> its own project`, default 1;
+     `1  Save to <name> (<sub>/<file>)` / `2  Make <folder name> its own project`,
+     default 1. Choice 1 keeps the parent project and writes the env file inside the
+     subfolder (for example `web/.env.local`): env paths may have folders as long as the
+     file name is `.env` or `.env.*` (`validate_env_relpath`, `pushkey_projectfs.py:103`).
+     Choice 2 on the free tier ends in `project_limit` (step 4);
    - nothing registered: `This folder isn't a Pushkey project yet.` then
      `Register it as "<folder name>"? [Y/n]`; "n" cancels;
-   - a store not migrated yet (`migration_pending`) or an unreadable config: the error,
+   - the store is not migrated yet (`migration_pending`): skip this step and do it after
+     step 3. A master-password unlock is what migrates it (`_after_master_unlock` calls
+     `ensure_migrated`, `pushkey_cli.py:440-451`), so refusing here would block the very
+     first use on a store PR #26 has not migrated yet. An unreadable config: the error,
      then the pause.
-3. Unlock: the existing master-password path, with the idle limit under `--popup`.
-   `PUSHKEY_MASTER` and agent tokens keep working as today; a token session that needs
-   to register a folder gets the existing scope refusal and the pause.
+3. Unlock: the existing master-password path, with the idle limit under `--popup`. Under
+   `--popup` a wrong password asks again, at most three tries, then the pause (today the
+   CLI exits at once, `pushkey_cli.py:463-465`; without `--popup` that stays).
+   `PUSHKEY_MASTER` and agent tokens keep working as today; a token session that needs to
+   register a folder gets the existing scope refusal and the pause.
 4. Register now if step 2 chose to (after unlock). `project_limit` and `project_exists`
    are shown as errors, then the pause.
-5. Target file: the project's `default_file`; else the first file `suggest()` gives
-   (`.env.local` for Next.js/Vite, else `.env`). Passed to the core explicitly.
+5. Target file: the first file `suggest()` gives for the folder the window works in: the
+   project's `default_file` when it is not `.env`; else `.env.local` when a Next.js or
+   Vite config is in that folder; else `.env` (`pushkey_connect.py:1431-1437`).
+   `register_project` always stores `default_file: ".env"` (`pushkey_connect.py:250-255`),
+   so `.env` counts as "not chosen", exactly as `suggest()` treats it. For choice 1 of a
+   subfolder, the check runs in the subfolder and the result is prefixed with its path.
+   The file is passed to the core explicitly.
 6. Key name: `NAME` if given. Otherwise `Not filled in yet (from .env.example):` and a
    numbered list of names that are in `.env.example` / `.env.sample`, are not in the
    target file, and are not connected in this project; `Key name [1]:` takes a number or
@@ -185,8 +209,13 @@ Used in  myapp-api  .env
 ```
 
 - 1: connect the existing key (the `cmd_connect` path, no value).
-- 2: hidden new value, then the existing rotate path (`_commit_rotation` +
-  `_after_value_change`), then connect here if not connected yet.
+- 2: hidden new value, then ONE confirmation before anything changes: the connect
+  preview for this project plus every file the replacement will rewrite (from the key's
+  connections), ending `Replace and update these files? [y/N]`. Only after "y": the
+  existing rotate path (`_commit_rotation` + `_after_value_change`), then the connect
+  here (with the confirmations it already has already answered by this one, except the
+  extra ones: browser-bundled name, other environment). A "no" or a timeout changes
+  nothing.
 - 3: asks `Vault name [OPENAI_API_KEY_MYAPP]:`, then the normal new-key flow with that
   vault name and the variable name unchanged (`--as`).
 - 4: cancel, pause.
@@ -216,12 +245,15 @@ Without `--popup` nothing changes: `getpass` and `input` as today.
 Each gets the text `Add key with Pushkey`, an `Icon`, and a `command` subkey whose
 default value is the command line:
 
-- run from source or pip: `"<python.exe>" "<absolute path of pushkey_cli.py>" add --here "%1" --popup`;
-- run as a frozen exe: `"<pushkey-cli.exe>" add --here "%1" --popup`, with a warning that
-  Smart App Control may block an unsigned exe.
+- run from source or pip: `"<python.exe>" "<absolute path of pushkey_cli.py>" add --here --folder "%1" --popup`;
+- run as a frozen exe: `"<pushkey-cli.exe>" add --here --folder "%1" --popup`, with a
+  warning that Smart App Control may block an unsigned exe.
 
-`install` refuses to point the menu into a `.worktrees` folder (a removed worktree would
-break it) and says why. `menu remove` deletes both keys. `menu status` prints whether each
+(`%V` in place of `%1` for the `Background` key.)
+
+`install` warns and stops when the script it would point at is inside a `.worktrees`
+folder (a removed worktree breaks the menu); `install --force` installs anyway, for
+testing a branch before it merges. `status` shows which checkout the menu points at. `menu remove` deletes both keys. `menu status` prints whether each
 key exists and its command. Registry access goes through one small interface so tests use
 an in-memory fake; one Windows-only test writes and deletes a throwaway key under
 `HKCU\Software\PushkeyTests\<random>`, never under `Software\Classes`.
@@ -249,8 +281,17 @@ Everything in the add-and-connect spec, section 5.7, plus:
 - Menu: fake registry gets both keys with the right quoting and `%1` / `%V`; remove
   deletes them; refusal outside Windows; refusal for a `.worktrees` path; the value never
   appears in a registry value (only the folder placeholder does).
-- A real end-to-end check on the owner's PC before hand-over: install the menu,
-  right-click a scratch project, run the happy path, screenshot the window and the file.
+- Builder's real check before hand-over, with a throwaway vault: a scratch home (set
+  `USERPROFILE`; the vault lives at `Path.home() / ".pushkey"`, `pushkey_shared.py:9`) with
+  its own master password and a scratch project; run the exact command line `menu
+  install` writes, in a new console window, through the happy path and the walk-away
+  case; screenshot the window and read the env file back. Then `menu install --force`
+  into the real registry, check `menu status` and the keys with `reg query`, and leave it
+  installed for the owner (`menu remove` undoes it).
+- The owner's check: the Explorer right-click itself uses the real vault and the real
+  master password, so only the owner can run it. Suggested: right-click an existing
+  project, add a dummy key such as `PUSHKEY_TEST_KEY`, then delete it. "Done" is
+  reported with this step marked as the owner's, not as verified by the builder.
 
 ## 6. Order of work
 
@@ -268,6 +309,23 @@ PR #26 is not merged: this branch rebases when it merges.
 ## 7. Owner decisions
 
 - Q1. Unlock option: A (taken from the approved mock; say if you want B or C later).
+
+Calls made after the builder check (the designer's, for the owner to check while reading):
+
+- `--here` is a flag and the folder comes from `--folder` (5.1), so `NAME` is never
+  read as a folder.
+- A store not migrated yet is resolved after unlock, because unlocking migrates it (5.2
+  step 2).
+- The target file follows `suggest()`, so a Next.js project gets `.env.local` even though
+  registration stores `.env` (5.2 step 5).
+- A subfolder of a project writes to the subfolder's own env file under the parent
+  project (`web/.env.local`) (5.2 step 2).
+- "Replace everywhere" asks once, listing every file it will rewrite, before anything
+  changes (5.3).
+- Under `--popup`, a wrong password gets three tries, and every exit path pauses (5.1,
+  5.2 step 3).
+- Installing the menu from a worktree needs `--force`; the Explorer right-click with the
+  real vault is the owner's check (5.5, 5.7).
 
 ## 8. Left to the builder
 
