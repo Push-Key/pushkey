@@ -7,6 +7,8 @@ out of answers raises EOFError. Keys carry dummy values. Helpers turn an unexpec
 exception into a failed assertion, so a RED run never reports an error before an assertion.
 """
 import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,8 +191,8 @@ def test_here_registered_folder_lists_names_and_writes_file(world, monkeypatch, 
 
     out = capsys.readouterr().out
     assert code == 0
-    assert "OPENAI_API_KEY=sk-abc+/=1" in (world.read() or "")
-    assert "OPENAI_API_KEY" in world.disk()
+    assert world.disk()["OPENAI_API_KEY"]["value"] == "sk-abc+/=1"
+    assert [l for l in (world.read() or "").splitlines() if l.startswith("OPENAI_API_KEY")] == ["OPENAI_API_KEY=sk-abc+/=1"]
     assert "Project  acme-web" in out
     assert "Save to acme-web" in out
     assert "Not filled in yet (from .env.example):" in out
@@ -408,7 +410,7 @@ def test_here_migration_pending_resolves_after_unlock(world, monkeypatch, capsys
 
 def test_add_without_name_and_without_here_is_a_usage_error(world, monkeypatch, capsys):
     assert _main(monkeypatch, "add") == 2
-    assert "NAME is required unless --here is given" in capsys.readouterr().err
+    assert "the following arguments are required: name" in capsys.readouterr().err
 
 
 def test_here_with_project_is_a_usage_error(world, monkeypatch, capsys):
@@ -438,7 +440,7 @@ def test_add_without_here_still_needs_a_name_in_the_shell(world, monkeypatch, ca
     result = _shell_cmd(world, "add", ["--notes", "x"], None, password=PASSWORD)
 
     assert result is None, repr(result)
-    assert "NAME is required unless --here is given" in capsys.readouterr().err
+    assert "the following arguments are required: name" in capsys.readouterr().err
 
 
 def test_clean_folder_arg_drive_root():
@@ -1151,3 +1153,296 @@ def test_add_here_returns_false_when_replace_cannot_write_the_file_connected_her
     assert world.read() == f"{NAME}={OLD}\n"
     assert seen == [False]
     assert NEW not in capsys.readouterr().out
+
+
+# -- final fix B (R20): the result tells the popup a save left something undone ----------------
+
+
+def _warn_on_connect(monkeypatch):
+    """Every real connect still writes, but its result carries a warning."""
+    real = pc.connect
+
+    def connect(**kwargs):
+        result = real(**kwargs)
+        result.warning = "last_error_not_recorded"
+        return result
+
+    monkeypatch.setattr(pc, "connect", connect)
+
+
+def _track_in(folder, text):
+    import subprocess
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    (folder / ".env").write_text(text, encoding="utf-8")
+    subprocess.run([*git, "init"], cwd=folder, check=True, capture_output=True)
+    subprocess.run([*git, "add", "-f", ".env"], cwd=folder, check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-m", "x"], cwd=folder, check=True, capture_output=True)
+
+
+def _boom_sync(monkeypatch):
+    def boom(**kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pc, "sync", boom)
+
+
+@pytest.mark.parametrize(
+    "lines, secrets",
+    [
+        (["MY_TOKEN", "y"], [SECRET]),
+        ([NAME, "1", "y"], []),
+        ([NAME, "2", "y"], [NEW]),
+        ([NAME, "3", "", "y"], ["sk-sep"]),
+    ],
+    ids=["new-key", "connect", "replace", "separate"],
+)
+def test_add_here_returns_saved_with_warnings_when_the_connect_here_carried_a_warning(
+    world, monkeypatch, lines, secrets
+):
+    _other_project(world)
+    seen = _spy_add_here(monkeypatch)
+    _warn_on_connect(monkeypatch)
+    feed(monkeypatch, lines, secrets)
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert len(seen) == 1 and seen[0] is cli._SAVED_WITH_WARNINGS
+    assert world.read() is not None
+
+
+def test_add_here_returns_saved_with_warnings_when_the_sync_raised(world, monkeypatch):
+    _other_project(world)
+    seen = _spy_add_here(monkeypatch)
+    _boom_sync(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert len(seen) == 1 and seen[0] is cli._SAVED_WITH_WARNINGS
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+
+
+def test_add_here_returns_saved_with_warnings_when_another_file_was_not_updated(world, monkeypatch, capsys):
+    other = _other_project(world)
+    _track_in(other, f"{NAME}={OLD}\n")
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert len(seen) == 1 and seen[0] is cli._SAVED_WITH_WARNINGS
+    assert "Not updated: other-web .env (file_tracked_by_git)" in capsys.readouterr().out
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+
+
+def test_add_here_returns_saved_with_warnings_when_connected_here_and_another_file_was_not_updated(
+    world, monkeypatch
+):
+    other = _other_project(world)
+    _connect_here_too(world)
+    _track_in(other, f"{NAME}={OLD}\n")
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert len(seen) == 1 and seen[0] is cli._SAVED_WITH_WARNINGS
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+
+
+def test_add_here_replace_connected_here_with_a_raising_sync_returns_false(world, monkeypatch, capsys):
+    _other_project(world)
+    _connect_here_too(world)
+    seen = _spy_add_here(monkeypatch)
+    _boom_sync(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert seen == [False]
+    assert "was rotated but its connected files were not updated" in capsys.readouterr().err
+    assert world.disk()[NAME]["value"] == NEW
+
+
+def test_after_value_change_returns_none_when_the_sync_raised(world, monkeypatch, capsys):
+    _other_project(world)
+    _boom_sync(monkeypatch)
+
+    outcome = cli._after_value_change(NAME, world.vault, PASSWORD, world.vault_key, None)
+
+    assert outcome is None
+    assert "Retry with: pushkey sync" in capsys.readouterr().err
+
+
+# -- final fix B (R21): a folder registered in this run is unregistered when nothing is saved --
+
+
+def test_here_error_exit_after_registering_leaves_the_folder_unregistered(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    before = world.disk()
+    feed(monkeypatch, ["", "MY_TOKEN"], [""])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "the value cannot be empty" in capsys.readouterr().err
+    assert pc.nearest_registered(load_config(), str(folder)) is None
+    assert world.disk() == before
+
+
+def test_here_declined_confirm_after_registering_leaves_the_folder_unregistered(world, monkeypatch):
+    folder = world.folder_named("newproj")
+    feed(monkeypatch, ["", "MY_TOKEN", "n"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == 0
+    assert pc.nearest_registered(load_config(), str(folder)) is None
+    assert "MY_TOKEN" not in world.disk()
+
+
+def test_here_unregistered_folder_that_saved_stays_registered(world, monkeypatch):
+    folder = world.folder_named("newproj")
+    feed(monkeypatch, ["", "MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == 0
+    assert pc.nearest_registered(load_config(), str(folder)) is not None
+
+
+def test_here_pre_registered_project_stays_registered_after_an_error_exit(world, monkeypatch):
+    feed(monkeypatch, ["MY_TOKEN"], [""])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert pc.nearest_registered(load_config(), str(world.folder)) is not None
+
+
+def test_here_registration_with_a_connection_is_kept_even_when_nothing_was_written(world, monkeypatch):
+    folder = world.folder_named("newproj")
+    monkeypatch.setattr(
+        pc, "_write_assignments",
+        lambda project, file, values: pc._WriteOutcome("file_tracked_by_git", {}, False),
+    )
+    feed(monkeypatch, ["", "MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == 0
+    assert "MY_TOKEN" in world.disk()
+    assert pc.nearest_registered(load_config(), str(folder)) is not None
+
+
+# -- final fix B (R19): --here never registers a drive root or the home folder ---------------------
+
+
+def _refusal(capsys):
+    err = capsys.readouterr().err
+    assert "This folder isn't a Pushkey project yet." in err
+    assert "Pushkey won't register a whole drive or your home folder from here. Run: pushkey project add \"" in err
+
+
+def test_here_refuses_a_drive_root(world, monkeypatch, capsys, tmp_path):
+    root = Path(tmp_path.anchor)
+    projects_before = pc.registered_projects(load_config())
+    asked = feed(monkeypatch, [], [])
+
+    code = _here(monkeypatch, root)
+
+    _refusal(capsys)
+    assert code == cli.EXIT_USAGE
+    assert asked.lines == [] and asked.secrets == []
+    assert pc.registered_projects(load_config()) == projects_before
+
+
+def test_here_refuses_the_home_folder(world, monkeypatch, capsys):
+    home = world.folder_named("fakehome")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    projects_before = pc.registered_projects(load_config())
+    asked = feed(monkeypatch, [], [])
+
+    code = _here(monkeypatch, home)
+
+    _refusal(capsys)
+    assert code == cli.EXIT_USAGE
+    assert asked.lines == [] and asked.secrets == []
+    assert pc.registered_projects(load_config()) == projects_before
+
+
+@pytest.mark.skipif(cli.os.name != "nt", reason="paths are case-insensitive on Windows only")
+def test_here_refuses_a_folder_that_only_spells_the_home_folder_differently(world, monkeypatch, capsys):
+    home = world.folder_named("fakehome")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path(str(home).upper())))
+    feed(monkeypatch, [], [])
+
+    code = _here(monkeypatch, home)
+
+    assert code == cli.EXIT_USAGE
+    assert "Pushkey won't register a whole drive" in capsys.readouterr().err
+
+
+def test_here_decide_still_uses_a_drive_root_that_is_already_registered(world, tmp_path, capsys):
+    root = str(Path(tmp_path.anchor))
+    registered, _ = pc.register_project(root)
+
+    plan = cli._here_decide(SimpleNamespace(file=None), load_config(), root, False)
+
+    assert plan.register is False
+    assert plan.project == registered
+    assert "Project  " in capsys.readouterr().out
+
+
+# -- final fix B (m1): the new-key path checks the target before asking the value ------------------
+
+
+def test_here_new_key_refuses_a_file_git_tracks_before_asking_the_value(world, monkeypatch, capsys):
+    _track_env(world)
+    before = world.disk()
+    asked = feed(monkeypatch, ["MY_TOKEN"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_IO
+    assert "file_tracked_by_git" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() == "A=1\n"
+
+
+def test_here_new_key_refuses_a_variable_another_key_holds_before_asking_the_value(world, monkeypatch, capsys):
+    world.put(
+        "HOLDER", value="holder-val",
+        connections=[{"project": world.project, "file": ".env", "var": "MY_TOKEN", "added": "2026-01-01T00:00:00"}],
+        projects=[world.project],
+    )
+    before = world.disk()
+    asked = feed(monkeypatch, ["MY_TOKEN"], [SECRET])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "var_taken" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() is None
+
+
+# -- final fix B (m2): --idle-timeout is checked ---------------------------------------------------------
+
+
+def test_here_idle_timeout_without_popup_is_a_usage_error(world, monkeypatch, capsys):
+    assert _main(monkeypatch, "add", "--here", "--idle-timeout", "5") == 2
+    assert "--idle-timeout needs --popup" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1"])
+def test_here_popup_idle_timeout_must_be_more_than_zero(world, monkeypatch, capsys, seconds):
+    assert _main(monkeypatch, "add", "--here", "--popup", f"--idle-timeout={seconds}") == 2
+    assert "--idle-timeout must be more than 0" in capsys.readouterr().err

@@ -844,10 +844,30 @@ def _refuse_registering(folder):
     sys.exit(EXIT_AUTH)
 
 
+def _is_drive_or_home(folder):
+    """True for a drive root (or share root) and for the user's home folder."""
+    path = Path(folder)
+    if path.parent == path or (path.anchor and path == Path(path.anchor)):
+        return True
+    try:
+        home = Path.home()
+        return os.path.normcase(str(path.resolve())) == os.path.normcase(str(home.resolve()))
+    except (OSError, RuntimeError):
+        return False
+
+
 def _here_decide(args, config, folder, token):
     """Spec 5.2 step 2: which project the folder belongs to, asking what must be asked."""
     folder_name = Path(folder).name or folder
     found = _pc.nearest_registered(config, folder)
+    if found is None and _is_drive_or_home(folder):
+        print("This folder isn't a Pushkey project yet.", file=sys.stderr)
+        print(
+            "Pushkey won't register a whole drive or your home folder from here. "
+            f'Run: pushkey project add "{folder}"',
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_USAGE)
     if found is None:
         print("This folder isn't a Pushkey project yet.")
         if token:
@@ -938,6 +958,9 @@ def _ask_value(name, prompt=None):
     return value
 
 
+_SAVED_WITH_WARNINGS = object()
+
+
 def _add_here(args, vault, password, vault_key, scopes):
     """``add --here``: spec 5.2 steps 2 (when deferred) and 4-9. True when the env file holds the value."""
     plan = getattr(args, "here_plan", None) or _here_resolve(args)
@@ -956,6 +979,43 @@ def _add_here(args, vault, password, vault_key, scopes):
             project, _record = _pc.register_project(plan.folder)
         except _CORE_ERRORS as error:
             _connect_error_exit(error)
+        # R21: a folder registered by this run that saves nothing is not left registered.
+        try:
+            outcome = _add_here_save(args, vault, password, vault_key, scopes, plan, project)
+        except BaseException:
+            _undo_registration(project, plan.folder, password, vault_key)
+            raise
+        if outcome is not True and outcome is not _SAVED_WITH_WARNINGS:
+            _undo_registration(project, plan.folder, password, vault_key)
+        return outcome
+    return _add_here_save(args, vault, password, vault_key, scopes, plan, project)
+
+
+def _undo_registration(project, folder, password, vault_key):
+    """Unregister a folder this run registered, unless a key is connected to it by now; never raises."""
+    try:
+        fresh = _pc._reload(vault_key, password)
+        if any(
+            _same_path(conn["project"], project)
+            for entry in fresh.values()
+            for conn in _connections_of(entry)
+        ):
+            return
+        _pc.unregister_project(project, vault_key=vault_key, password=password)
+    except Exception as error:
+        code = error.code if isinstance(error, _pc.ConnectError) else type(error).__name__
+        print(f"Could not undo registering {folder}: {code}", file=sys.stderr)
+
+
+def _connect_outcome(result):
+    """What a connect here means for ``_add_here``: True, ``_SAVED_WITH_WARNINGS`` or False (not written)."""
+    if result is None or not result.written:
+        return False
+    return _SAVED_WITH_WARNINGS if (result.health_warning or result.warning) else True
+
+
+def _add_here_save(args, vault, password, vault_key, scopes, plan, project):
+    """The part of ``add --here`` after the project is known: name, checks, value, connect."""
     try:
         config = _connect_config()
     except _CORE_ERRORS as error:
@@ -977,9 +1037,14 @@ def _add_here(args, vault, password, vault_key, scopes):
     args.file = file
     if key in vault:
         return _existing_key_flow(args, vault, password, vault_key, key, var, project, file, scopes=scopes)
+    try:
+        # Every refusal that needs no value (var_taken, a file git tracks, a bad path) comes before the prompt.
+        _pc.preview(vault, config, key_name=key, project=project, file=file, var=var, value="")
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
     value = _ask_value(key)
     result = _connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
-    return bool(result is not None and result.written)
+    return _connect_outcome(result)
 
 
 def _existing_key_flow(args, vault, password, vault_key, key, var, project, file, *, scopes=None):
@@ -1014,7 +1079,7 @@ def _existing_key_flow(args, vault, password, vault_key, key, var, project, file
         return _replace_and_connect(args, vault, password, vault_key, key, var, project, file, config, scopes=scopes)
     if answer == "1":
         result = _connect_flow(args, vault, password, vault_key, key, value=None)
-        return bool(result is not None and result.written)
+        return _connect_outcome(result)
     label = re.sub(r"[^A-Z0-9]", "_", _project_label(config, project).upper())
     default = f"{key}_{label}"
     try:
@@ -1035,7 +1100,7 @@ def _existing_key_flow(args, vault, password, vault_key, key, var, project, file
         _connect_error_exit(error)
     value = _ask_value(new_name)
     result = _connect_flow(args, vault, password, vault_key, new_name, value=value, notes=args.notes or "")
-    return bool(result is not None and result.written)
+    return _connect_outcome(result)
 
 
 def _replace_and_connect(args, vault, password, vault_key, key, var, project, file, config, *, scopes=None):
@@ -1081,11 +1146,22 @@ def _replace_and_connect(args, vault, password, vault_key, key, var, project, fi
     if warning:
         print(warning, file=sys.stderr)
     results = _after_value_change(key, vault, password, vault_key, scopes)
+    if results is None:
+        results = []
+        undone = True
+    else:
+        undone = bool(warning)
+
+    def mine(row):
+        return _pc._matches({"project": row.project, "file": row.file, "var": row.var}, project, file, var)
+
+    undone = undone or any(
+        (not r.written and not mine(r)) or r.health_warning or r.warning for r in results
+    )
     if here:
-        return any(
-            r.written and _pc._matches({"project": r.project, "file": r.file, "var": r.var}, project, file, var)
-            for r in results
-        )
+        if not any(r.written and mine(r) for r in results):
+            return False
+        return _SAVED_WITH_WARNINGS if undone else True
     try:
         result = _pc.connect(
             key_name=key, project=project, file=file, var=var, confirmed=confirmed,
@@ -1094,7 +1170,8 @@ def _replace_and_connect(args, vault, password, vault_key, key, var, project, fi
     except _CORE_ERRORS as error:
         _connect_error_exit(error)
     _print_connect_result(result)
-    return bool(result.written)
+    outcome = _connect_outcome(result)
+    return _SAVED_WITH_WARNINGS if outcome is True and undone else outcome
 
 
 def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
@@ -1102,7 +1179,8 @@ def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
 
     A session that may inject syncs; a token without ``inject`` lists the connections it
     could not write. The value is already saved when this runs, so a sync that cannot
-    start is one warning line, never an error (a retry would rotate twice).
+    start is one warning line, never an error (a retry would rotate twice). Returns the
+    sync rows, ``[]`` for a token without ``inject``, and None when the sync raised.
     """
     if scopes is not None and "inject" not in scopes:
         try:
@@ -1126,7 +1204,7 @@ def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
             f"Retry with: pushkey sync {name}",
             file=sys.stderr,
         )
-        return []
+        return None
     for result in results:
         label = _project_label(config, result.project)
         if not result.written:
@@ -1720,9 +1798,14 @@ def _check_add_usage(parser, args):
             parser.error("--here cannot be combined with --project")
         if args.value is not None:
             parser.error("--here never takes a value on the command line")
+        if args.idle_timeout is not None:
+            if not args.popup:
+                parser.error("--idle-timeout needs --popup")
+            if args.idle_timeout <= 0:
+                parser.error("--idle-timeout must be more than 0")
         return
     if args.name is None:
-        parser.error("NAME is required unless --here is given")
+        parser.error("the following arguments are required: name")
     for option, given in (
         ("--folder", args.folder is not None),
         ("--popup", args.popup),
@@ -1746,7 +1829,9 @@ def _run_popup(args, body):
     """Run ``body`` the way the Explorer window needs it: idle limit, closing countdown, pause on trouble.
 
     ``body`` does the whole ``add --here`` run and returns True only when the value was saved
-    to the env file. Exits with the run's code; without a console it just returns ``body()``.
+    to the env file with nothing left undone (the window counts down), ``_SAVED_WITH_WARNINGS``
+    when it was saved but something was not (exit 0, the window pauses). Exits with the run's
+    code; without a console it just returns ``body()``.
     """
     global _PROMPTS
     if not _td.available():
@@ -1758,8 +1843,9 @@ def _run_popup(args, body):
     code = EXIT_ERROR
     pause = True
     try:
-        saved = body() is True
-        code = EXIT_OK if saved else EXIT_ERROR
+        outcome = body()
+        saved = outcome is True
+        code = EXIT_OK if saved or outcome is _SAVED_WITH_WARNINGS else EXIT_ERROR
     except _td.InputTimeout as stop:
         print()
         print(f"No input for {_popup_seconds(stop.seconds)} s. Nothing was saved. Closing.")

@@ -18,12 +18,14 @@ import pushkey_crypto
 import pushkey_tiers
 import pushkey_timedinput as td
 from pushkey_crypto import generate_recovery_code
-from pushkey_vault import load_vault, save_vault
+from pushkey_vault import load_config, load_vault, save_vault
 
 PASSWORD = "cli-popup-password"
 OLD = "old-secret-value"
 SECRET = "sk-test-1"
 CLOSE = "Press any key to close."
+NAME = "OPENAI_API_KEY"
+NEW = "new-val"
 
 
 def _entry(**extra):
@@ -618,3 +620,248 @@ def test_popup_prompts_are_restored_after_a_timeout(world, monkeypatch, capsys, 
     assert code == 1
     assert "No input for 7 s." in capsys.readouterr().out
     assert cli._PROMPTS is before
+
+
+# -- final fix B (R20): a save that left something undone pauses instead of counting down ----
+
+
+def _git(folder, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+        cwd=folder, check=True, capture_output=True,
+    )
+
+
+def _connected_elsewhere(world, tracked=False):
+    """A second registered folder whose .env holds NAME (OLD), connected to the vault key NAME."""
+    other = world.folder.parent / "other-web"
+    other.mkdir()
+    path, _ = pc.register_project(str(other))
+    (other / ".env").write_text(f"{NAME}={OLD}\n", encoding="utf-8")
+    if tracked:
+        _git(other, "init")
+        _git(other, "add", "-f", ".env")
+        _git(other, "commit", "-m", "x")
+    vault, vault_key = load_vault(PASSWORD)
+    vault[NAME] = _entry(
+        value=OLD, projects=[path],
+        connections=[{"project": path, "file": ".env", "var": NAME, "added": "2026-01-01T00:00:00"}],
+    )
+    save_vault(vault, PASSWORD, vault_key=vault_key)
+    return other
+
+
+def _warn_on_connect(monkeypatch):
+    """Every real connect still writes, but its result carries a warning."""
+    real = pc.connect
+
+    def connect(**kwargs):
+        result = real(**kwargs)
+        result.warning = "last_error_not_recorded"
+        return result
+
+    monkeypatch.setattr(pc, "connect", connect)
+
+
+def test_popup_saved_with_warnings_result_pauses_and_exits_0(world, monkeypatch, capsys, keys, waits):
+    _fake_add_here(monkeypatch, cli._SAVED_WITH_WARNINGS)
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert CLOSE in out
+    assert waits.seen == [None]
+    assert "Closing in 5 s." not in out
+
+
+def test_popup_connect_warning_after_a_write_pauses_with_exit_0(world, monkeypatch, capsys, keys, waits):
+    _warn_on_connect(monkeypatch)
+    keys.type("MY_TOKEN\r", SECRET + "\r", "y\r")
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = _text(capsys)
+    assert code == 0
+    assert f"MY_TOKEN={SECRET}" in (world.read() or "")
+    assert "last_error_not_recorded" in out
+    assert CLOSE in out
+    assert waits.seen == [None]
+    assert "Closing in 5 s." not in out
+
+
+def test_popup_replace_with_a_file_the_sync_cannot_write_pauses_with_exit_0(world, monkeypatch, capsys, keys, waits):
+    other = _connected_elsewhere(world, tracked=True)
+    keys.type(NAME + "\r", "2\r", NEW + "\r", "y\r")
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = _text(capsys)
+    assert code == 0
+    assert "Not updated: other-web .env (file_tracked_by_git)" in out
+    assert f"{NAME}={NEW}" in (world.read() or "").splitlines()
+    assert (other / ".env").read_text(encoding="utf-8") == f"{NAME}={OLD}\n"
+    assert CLOSE in out
+    assert waits.seen == [None]
+    assert "Closing in 5 s." not in out
+
+
+def test_popup_replace_whose_sync_raises_pauses_with_exit_0(world, monkeypatch, capsys, keys, waits):
+    _connected_elsewhere(world)
+
+    def boom(**kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(pc, "sync", boom)
+    keys.type(NAME + "\r", "2\r", NEW + "\r", "y\r")
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = _text(capsys)
+    assert code == 0
+    assert "was rotated but its connected files were not updated (RuntimeError)" in out
+    assert f"{NAME}={NEW}" in (world.read() or "").splitlines()
+    assert CLOSE in out
+    assert waits.seen == [None]
+    assert "Closing in 5 s." not in out
+
+
+def test_popup_replace_that_updates_every_file_still_counts_down(world, monkeypatch, capsys, keys, waits):
+    other = _connected_elsewhere(world)
+    keys.type(NAME + "\r", "2\r", NEW + "\r", "y\r")
+    waits.answers = [False]
+
+    code = _popup(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Closing in 5 s. Press any key to keep it open." in out
+    assert waits.seen == [5]
+    assert f"{NAME}={NEW}" in (other / ".env").read_text(encoding="utf-8").splitlines()
+    assert f"{NAME}={NEW}" in (world.read() or "").splitlines()
+
+
+# -- final fix B (R21): a folder registered in this run is unregistered when nothing is saved --
+
+
+def _new_folder(world, name="newproj"):
+    folder = world.folder.parent / name
+    folder.mkdir()
+    return folder
+
+
+def _is_registered(folder):
+    return pc.nearest_registered(load_config(), str(folder)) is not None
+
+
+def test_popup_timeout_after_registering_leaves_the_folder_unregistered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    keys.type("\r")
+    keys.idle()
+
+    code = _popup(monkeypatch, folder)
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "No input for 120 s. Nothing was saved. Closing." in out
+    assert not _is_registered(folder)
+    assert _is_registered(world.folder)
+    assert waits.seen == []
+
+
+def test_popup_cancel_after_registering_leaves_the_folder_unregistered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    keys.type("\r", "EXISTING\r", "4\r")
+
+    code = _popup(monkeypatch, folder)
+
+    out = _text(capsys)
+    assert code == 1
+    assert "EXISTING is already in the vault." in out
+    assert "Cancelled." in out
+    assert CLOSE in out
+    assert not _is_registered(folder)
+
+
+def test_popup_error_exit_after_registering_leaves_the_folder_unregistered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    keys.type("\r", "MY_TOKEN\r", "\r")
+
+    code = _popup(monkeypatch, folder)
+
+    out = _text(capsys)
+    assert code == cli.EXIT_USAGE
+    assert "the value cannot be empty" in out
+    assert CLOSE in out
+    assert not _is_registered(folder)
+    assert "MY_TOKEN" not in world.disk()
+
+
+def test_popup_successful_run_keeps_the_folder_registered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    keys.type("\r", "MY_TOKEN\r", SECRET + "\r", "y\r")
+    waits.answers = [False]
+
+    code = _popup(monkeypatch, folder)
+
+    assert code == 0
+    assert _is_registered(folder)
+    assert f"MY_TOKEN={SECRET}" in (folder / ".env").read_text(encoding="utf-8")
+
+
+def test_popup_saved_with_warnings_keeps_the_folder_registered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    _warn_on_connect(monkeypatch)
+    keys.type("\r", "MY_TOKEN\r", SECRET + "\r", "y\r")
+
+    code = _popup(monkeypatch, folder)
+
+    assert code == 0
+    assert _is_registered(folder)
+
+
+def test_popup_connected_but_not_written_keeps_the_folder_registered(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    monkeypatch.setattr(
+        pc, "_write_assignments",
+        lambda project, file, values: pc._WriteOutcome("file_tracked_by_git", {}, False),
+    )
+    keys.type("\r", "MY_TOKEN\r", SECRET + "\r", "y\r")
+
+    code = _popup(monkeypatch, folder)
+
+    assert code == 1
+    assert "Connected, not written: file_tracked_by_git" in capsys.readouterr().out
+    assert "MY_TOKEN" in world.disk()
+    assert _is_registered(folder)
+
+
+def test_popup_timeout_in_a_registered_project_keeps_it_registered(world, monkeypatch, capsys, keys, waits):
+    keys.type("MY_TOKEN\r")
+    keys.idle()
+
+    code = _popup(monkeypatch, world.folder)
+
+    assert code == 1
+    assert _is_registered(world.folder)
+
+
+def test_popup_failed_undo_says_so_and_keeps_the_original_outcome(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+
+    def refuse(path, **kwargs):
+        raise pc.ConnectError("project_not_registered", {"project": path})
+
+    monkeypatch.setattr(pc, "unregister_project", refuse)
+    keys.type("\r")
+    keys.idle()
+
+    code = _popup(monkeypatch, folder)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "No input for 120 s. Nothing was saved. Closing." in captured.out
+    assert "Could not undo registering " in captured.err
+    assert captured.err.strip().endswith(": project_not_registered")
+    assert str(folder.name) in captured.err
+    assert waits.seen == []
