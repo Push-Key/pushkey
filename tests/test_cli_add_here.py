@@ -278,17 +278,6 @@ def test_here_never_prints_the_value(world, monkeypatch, capsys):
     assert SECRET not in captured.out + captured.err
 
 
-def test_here_existing_key_name_is_refused_until_the_choices_exist(world, monkeypatch, capsys):
-    before = world.disk()
-    asked = feed(monkeypatch, [], [])
-
-    _here(monkeypatch, world.folder, "existing")
-
-    assert asked.secrets == []
-    assert "Error: 'EXISTING' already exists. Use 'rotate' to update." in capsys.readouterr().err
-    assert world.disk() == before
-
-
 def test_here_empty_value_is_a_usage_error(world, monkeypatch, capsys):
     before = world.disk()
     feed(monkeypatch, ["MY_TOKEN"], [""])
@@ -695,3 +684,372 @@ def test_add_here_returns_false_when_the_file_is_tracked_by_git(world, monkeypat
     assert code == 0
     assert "Connected, not written: file_tracked_by_git" in capsys.readouterr().out
     assert seen == [False]
+
+
+# -- a key name that is already in the vault ---------------------------------------------------
+
+NEW = "new-val"
+NAME = "OPENAI_API_KEY"
+
+
+def _other_project(world, name=NAME, **extra):
+    """A second registered folder whose .env holds `name` (OLD), with the vault key connected to it."""
+    other = world.folder_named("other-web")
+    path, _ = pc.register_project(str(other))
+    (other / ".env").write_text(f"{name}={OLD}\n", encoding="utf-8")
+    connections = [{"project": path, "file": ".env", "var": name, "added": "2026-01-01T00:00:00"}]
+    world.put(name, value=OLD, connections=connections, projects=[path], **extra)
+    return other
+
+
+def _connect_here_too(world, name=NAME):
+    """The key is also connected to this project's .env (which holds OLD already)."""
+    (world.folder / ".env").write_text(f"{name}={OLD}\n", encoding="utf-8")
+    vault = world.disk()
+    vault[name]["connections"].append(
+        {"project": world.project, "file": ".env", "var": name, "added": "2026-01-01T00:00:00"}
+    )
+    vault[name]["projects"].append(world.project)
+    save_vault(vault, PASSWORD, vault_key=world.vault_key)
+    world.refresh()
+
+
+def _lines_of(text):
+    return (text or "").splitlines()
+
+
+def test_here_existing_key_name_shows_the_four_choices(world, monkeypatch, capsys):
+    other = _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME], [])
+
+    code = _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"{NAME} is already in the vault." in out
+    assert "Used in  other-web  .env" in out
+    assert "  1  Connect the saved key here (no typing)" in out
+    assert "  2  Replace its value everywhere it's used, and connect it here" in out
+    assert "  3  Save a separate key for this project (asks for a vault name)" in out
+    assert "  4  Cancel" in out
+    assert asked.lines == ["Key name: ", "Choice [1]: "]
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+
+
+def test_existing_key_choice_1_connects_without_asking_value(world, monkeypatch):
+    other = _other_project(world)
+    asked = feed(monkeypatch, [NAME, "1", "y"], [])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert asked.secrets == []
+    assert asked.lines == ["Key name: ", "Choice [1]: ", "Confirm? [y/N] "]
+    assert f"{NAME}={OLD}" in _lines_of(world.read())
+    assert world.disk()[NAME]["value"] == OLD
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert len(world.disk()[NAME]["connections"]) == 2
+
+
+def test_existing_key_empty_choice_means_connect(world, monkeypatch):
+    _other_project(world)
+    asked = feed(monkeypatch, [NAME, "", "y"], [])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert asked.secrets == []
+    assert f"{NAME}={OLD}" in _lines_of(world.read())
+
+
+def test_existing_key_unknown_choice_asks_again(world, monkeypatch, capsys):
+    _other_project(world)
+    asked = feed(monkeypatch, [NAME, "9", "4"], [])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "Enter 1, 2, 3 or 4." in capsys.readouterr().out
+    assert asked.lines == ["Key name: ", "Choice [1]: ", "Choice [1]: "]
+    assert world.read() is None
+
+
+def test_existing_key_end_of_input_at_the_choice_cancels(world, monkeypatch, capsys):
+    _other_project(world)
+    before = world.disk()
+    feed(monkeypatch, [NAME], [])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "Cancelled." in capsys.readouterr().out
+    assert world.disk() == before
+    assert world.read() is None
+
+
+def test_choice_2_declined_changes_nothing(world, monkeypatch, capsys):
+    other = _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "2", "n"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert asked.secrets == [f"New value for {NAME} (hidden): "]
+    assert asked.lines[-1] == "Replace and update these files? [y/N] "
+    assert "Cancelled." in out
+    assert world.disk() == before
+    assert world.disk()[NAME]["value"] == OLD
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert world.read() is None
+
+
+def test_choice_2_confirmed_rotates_updates_other_and_connects(world, monkeypatch, capsys):
+    other = _other_project(world)
+    asked = feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert asked.lines == ["Key name: ", "Choice [1]: ", "Replace and update these files? [y/N] "]
+    disk = world.disk()[NAME]
+    assert disk["value"] == NEW
+    assert disk["history"][0]["value"] == OLD
+    assert f"{NAME}={NEW}" in _lines_of(world.read(folder=other))
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+    assert len(disk["connections"]) == 2
+    assert NEW not in captured.out + captured.err
+    assert OLD not in captured.out + captured.err
+
+
+def test_choice_2_lists_files_before_asking(world, monkeypatch, capsys):
+    _other_project(world)
+    asked = feed(monkeypatch, [NAME, "2", "n"], [NEW])
+    snapshots = []
+    ask_line = asked.ask_line
+
+    def spy(prompt=""):
+        if prompt.startswith("Replace and update"):
+            snapshots.append(capsys.readouterr().out)
+        return ask_line(prompt)
+
+    monkeypatch.setattr("builtins.input", spy)
+
+    _here(monkeypatch, world.folder)
+
+    assert len(snapshots) == 1
+    before_question = snapshots[0]
+    assert "Will update:" in before_question
+    assert "  other-web  .env" in before_question.partition("Will update:")[2]
+    assert "Save to acme-web" in before_question
+
+
+def test_choice_2_empty_value_changes_nothing(world, monkeypatch, capsys):
+    other = _other_project(world)
+    before = world.disk()
+    feed(monkeypatch, [NAME, "2"], [""])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "the value cannot be empty" in capsys.readouterr().err
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+
+
+def test_choice_2_already_connected_here_updates_both_without_a_preview(world, monkeypatch, capsys):
+    other = _other_project(world)
+    _connect_here_too(world)
+    asked = feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Save to" not in out
+    assert asked.lines == ["Key name: ", "Choice [1]: ", "Replace and update these files? [y/N] "]
+    assert world.disk()[NAME]["value"] == NEW
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+    assert f"{NAME}={NEW}" in _lines_of(world.read(folder=other))
+    assert len(world.disk()[NAME]["connections"]) == 2
+
+
+def test_choice_2_extra_confirmation_declined_changes_nothing(world, monkeypatch):
+    other = _other_project(world, env="prod")
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "2", "y", "n"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert asked.lines[-1] == "This key is for another environment. Continue? [y/N] "
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert world.read() is None
+
+
+def test_choice_2_extra_confirmation_accepted_rotates_and_connects(world, monkeypatch):
+    other = _other_project(world, env="prod")
+    asked = feed(monkeypatch, [NAME, "2", "y", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert asked.lines[-1] == "This key is for another environment. Continue? [y/N] "
+    assert world.disk()[NAME]["value"] == NEW
+    assert f"{NAME}={NEW}" in _lines_of(world.read(folder=other))
+    assert f"{NAME}={NEW}" in _lines_of(world.read())
+
+
+def test_choice_3_separate_vault_name(world, monkeypatch):
+    other = _other_project(world)
+    asked = feed(monkeypatch, [NAME, "3", "", "y"], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    disk = world.disk()
+    assert code == 0
+    assert asked.lines[2:3] == [f"Vault name [{NAME}_ACME_WEB]: "]
+    assert asked.secrets == [f"Value for {NAME}_ACME_WEB (hidden): "]
+    assert disk.get(f"{NAME}_ACME_WEB", {}).get("value") == "sk-sep"
+    assert f"{NAME}=sk-sep" in _lines_of(world.read())
+    assert disk[NAME]["value"] == OLD
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+
+
+def test_choice_3_typed_vault_name(world, monkeypatch):
+    _other_project(world)
+    feed(monkeypatch, [NAME, "3", "my_second_key", "y"], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert world.disk().get("MY_SECOND_KEY", {}).get("value") == "sk-sep"
+    assert f"{NAME}=sk-sep" in _lines_of(world.read())
+
+
+@pytest.mark.parametrize("typed", [NAME, NAME.lower(), "EXISTING"])
+def test_choice_3_rejects_existing_vault_name(world, monkeypatch, capsys, typed):
+    _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "3", typed], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "key_exists" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() is None
+
+
+def test_choice_3_rejects_a_vault_name_that_is_not_a_variable_name(world, monkeypatch, capsys):
+    _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "3", "two words"], ["sk-sep"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == cli.EXIT_USAGE
+    assert "invalid_var" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read() is None
+
+
+def test_choice_4_cancels(world, monkeypatch, capsys):
+    other = _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, [NAME, "4"], ["never-asked"])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert "Cancelled." in capsys.readouterr().out
+    assert asked.secrets == []
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+    assert world.read() is None
+
+
+def test_existing_key_invalid_variable_name_is_refused_before_any_value(world, monkeypatch, capsys):
+    other = _other_project(world)
+    before = world.disk()
+    asked = feed(monkeypatch, ["2"], [NEW])
+
+    code = _here(monkeypatch, world.folder, NAME, "--as", "bad name")
+
+    assert code == cli.EXIT_USAGE
+    assert "invalid_var" in capsys.readouterr().err
+    assert asked.secrets == []
+    assert asked.lines == []
+    assert world.disk() == before
+    assert world.read(folder=other) == f"{NAME}={OLD}\n"
+
+
+def test_existing_key_as_option_names_the_variable_in_the_file(world, monkeypatch):
+    _other_project(world)
+    feed(monkeypatch, ["1", "y"], [])
+
+    code = _here(monkeypatch, world.folder, NAME, "--as", "OTHER_VAR")
+
+    assert code == 0
+    assert f"OTHER_VAR={OLD}" in _lines_of(world.read())
+
+
+@pytest.mark.parametrize(
+    "lines, secrets, expected",
+    [
+        (["1", "y"], [], True),
+        (["2", "y"], [NEW], True),
+        (["2", "n"], [NEW], False),
+        (["3", "", "y"], ["sk-sep"], True),
+        (["4"], [], False),
+    ],
+    ids=["connect", "replace", "replace-declined", "separate", "cancel"],
+)
+def test_add_here_returns_true_only_when_the_file_here_holds_the_value(
+    world, monkeypatch, lines, secrets, expected
+):
+    _other_project(world)
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, [NAME, *lines], secrets)
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert seen == [expected]
+
+
+def test_add_here_returns_true_for_replace_when_already_connected_here(world, monkeypatch):
+    _other_project(world)
+    _connect_here_too(world)
+    seen = _spy_add_here(monkeypatch)
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert seen == [True]
+
+
+def test_add_here_returns_false_when_replace_cannot_write_the_file_here(world, monkeypatch, capsys):
+    _other_project(world)
+    seen = _spy_add_here(monkeypatch)
+    monkeypatch.setattr(
+        pc, "_write_assignments",
+        lambda project, file, values: pc._WriteOutcome("file_tracked_by_git", {}, False),
+    )
+    feed(monkeypatch, [NAME, "2", "y"], [NEW])
+
+    code = _here(monkeypatch, world.folder)
+
+    assert code == 0
+    assert world.disk()[NAME]["value"] == NEW
+    assert seen == [False]
+    assert NEW not in capsys.readouterr().out

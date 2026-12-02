@@ -901,10 +901,10 @@ def _pick_name(vault, project, file):
     return answer
 
 
-def _ask_value(name):
-    """The hidden value of a new key; an empty one is an error."""
+def _ask_value(name, prompt=None):
+    """The hidden value of a key; an empty one is an error."""
     try:
-        value = _PROMPTS.secret(f"Value for {name} (hidden): ")
+        value = _PROMPTS.secret(prompt or f"Value for {name} (hidden): ")
     except (EOFError, KeyboardInterrupt):
         print("Aborted.", file=sys.stderr)
         sys.exit(EXIT_ERROR)
@@ -944,18 +944,128 @@ def _add_here(args, vault, password, vault_key, scopes):
         print("Error: the key name cannot be empty", file=sys.stderr)
         sys.exit(EXIT_USAGE)
     key = typed.upper()
-    if key in vault:
-        print(f"Error: '{key}' already exists. Use 'rotate' to update.", file=sys.stderr)
-        return False
     if args.as_var is None:
         args.as_var = typed if typed != key else None
-    if not _pc._VAR_NAME.fullmatch(args.as_var or key):
-        _connect_error_exit(_pc.ConnectError("invalid_var", {"var": args.as_var or key}))
-    value = _ask_value(key)
+    var = args.as_var or key
+    if not _pc._VAR_NAME.fullmatch(var):
+        _connect_error_exit(_pc.ConnectError("invalid_var", {"var": var}))
     args.project = project
     args.file = file
-    result = _connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
+    if key in vault:
+        return _existing_key_flow(args, vault, password, vault_key, key, var, project, file, scopes=scopes)
+    value = _ask_value(key)
+    result =_connect_flow(args, vault, password, vault_key, key, value=value, notes=args.notes or "")
     return bool(result is not None and result.written)
+
+
+def _existing_key_flow(args, vault, password, vault_key, key, var, project, file, *, scopes=None):
+    """``add --here`` for a name already in the vault: connect it, replace it, save a separate key or cancel."""
+    try:
+        config = _connect_config()
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
+    print(f"{key} is already in the vault.")
+    for conn in _connections_of(vault.get(key)):
+        print(f"Used in  {_project_label(config, conn['project'])}  {conn['file']}")
+    print("  1  Connect the saved key here (no typing)")
+    print("  2  Replace its value everywhere it's used, and connect it here")
+    print("  3  Save a separate key for this project (asks for a vault name)")
+    print("  4  Cancel")
+    while True:
+        try:
+            answer = _PROMPTS.line("Choice [1]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print("Cancelled.")
+            return False
+        if answer in ("", "1", "2", "3", "4"):
+            answer = answer or "1"
+            break
+        print("Enter 1, 2, 3 or 4.")
+    if answer == "4":
+        print("Cancelled.")
+        return False
+    args.project = project
+    args.file = file
+    args.as_var = var
+    if answer == "2":
+        return _replace_and_connect(args, vault, password, vault_key, key, var, project, file, scopes=scopes)
+    if answer == "1":
+        result = _connect_flow(args, vault, password, vault_key, key, value=None)
+        return bool(result is not None and result.written)
+    label = re.sub(r"[^A-Z0-9]", "_", _project_label(config, project).upper())
+    default = f"{key}_{label}"
+    try:
+        typed = _PROMPTS.line(f"Vault name [{default}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        print("Cancelled.")
+        return False
+    new_name = (typed or default).upper()
+    if not _pc._VAR_NAME.fullmatch(new_name):
+        _connect_error_exit(_pc.ConnectError("invalid_var", {"var": new_name}))
+    if new_name in vault:
+        _connect_error_exit(_pc.ConnectError("key_exists", {"key": new_name}))
+    value = _ask_value(new_name)
+    result = _connect_flow(args, vault, password, vault_key, new_name, value=value, notes=args.notes or "")
+    return bool(result is not None and result.written)
+
+
+def _replace_and_connect(args, vault, password, vault_key, key, var, project, file, *, scopes=None):
+    """Choice 2: one new value for the key everywhere it is used, and connect it here.
+
+    Nothing is saved or written until every question has been answered "y".
+    """
+    try:
+        config = _connect_config()
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
+    value = _ask_value(key, f"New value for {key} (hidden): ")
+    connections = _connections_of(vault.get(key))
+    here = any(_pc._matches(conn, project, file, var) for conn in connections)
+    preview = None
+    if not here:
+        try:
+            preview = _pc.preview(vault, config, key_name=key, project=project, file=file, var=var, value=value)
+        except _CORE_ERRORS as error:
+            _connect_error_exit(error)
+        print(preview.line)
+    if connections:
+        print("Will update:")
+        for conn in connections:
+            print(f"  {_project_label(config, conn['project'])}  {conn['file']}")
+    if not _ask_yes("Replace and update these files? [y/N] "):
+        print("Cancelled.")
+        return False
+    confirmed = []
+    for code in (preview.needs_confirm if preview is not None else []):
+        if not _ask_yes(_EXTRA_CONFIRM_PROMPTS.get(code, f"{code}. Continue? [y/N] ")):
+            print("Cancelled.")
+            return False
+        confirmed.append(code)
+    try:
+        warning = _commit_rotation(vault, password, vault_key, key, value)
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
+    log_event(f"cli: rotated {key}")
+    print(f"Rotated {key}")
+    if warning:
+        print(warning, file=sys.stderr)
+    results = _after_value_change(key, vault, password, vault_key, scopes)
+    if here:
+        return any(
+            r.written and _pc._matches({"project": r.project, "file": r.file, "var": r.var}, project, file, var)
+            for r in results
+        )
+    try:
+        result = _pc.connect(
+            key_name=key, project=project, file=file, var=var, confirmed=confirmed,
+            write=True, actor=_core_actor(password), **_core_credentials(vault, password, vault_key),
+        )
+    except _CORE_ERRORS as error:
+        _connect_error_exit(error)
+    _print_connect_result(result)
+    return bool(result.written)
 
 
 def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
@@ -972,7 +1082,7 @@ def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
             config = {}
         for conn in _connections_of(vault.get(name)):
             print(f"{indent}Not updated (token lacks inject): {_project_label(config, conn['project'])} {conn['file']}")
-        return
+        return []
     try:
         config = _connect_config()
         results = _pc.sync(key_name=name, actor=_core_actor(password), **_core_credentials(vault, password, vault_key))
@@ -987,7 +1097,7 @@ def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
             f"Retry with: pushkey sync {name}",
             file=sys.stderr,
         )
-        return
+        return []
     for result in results:
         label = _project_label(config, result.project)
         if not result.written:
@@ -997,6 +1107,7 @@ def _after_value_change(name, vault, password, vault_key, scopes, indent=""):
         for warning in (result.health_warning, result.warning):
             if warning:
                 print(warning, file=sys.stderr)
+    return results
 
 
 def _commit_rotation(vault, password, vault_key, name, new_value):
