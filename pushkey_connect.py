@@ -1372,6 +1372,65 @@ def _env_names(project: str, relpath: str) -> list[str]:
     return [line.name for line in pushkey_env.parse_env_lines(text)]
 
 
+def _sub_of(project: str, folder: str) -> Optional[str]:
+    """``folder`` below ``project`` as a POSIX path ("" for the project itself), or None when outside."""
+    base = os.path.normpath(project)
+    path = os.path.normpath(folder)
+    base_key, path_key = os.path.normcase(base), os.path.normcase(path)
+    if path_key == base_key:
+        return ""
+    prefix = base_key if base_key.endswith(os.sep) else base_key + os.sep
+    if not path_key.startswith(prefix):
+        return None
+    return path[len(prefix):].replace("\\", "/")
+
+
+def nearest_registered(config: dict, folder: str) -> Optional[tuple[str, str]]:
+    """``(registered key, sub)`` for ``folder`` or its nearest registered ancestor, else None."""
+    best: Optional[tuple[str, str]] = None
+    for key in registered_projects(config):
+        sub = _sub_of(key, folder)
+        if sub is None:
+            continue
+        if best is None or len(sub) < len(best[1]):
+            best = (key, sub)
+    return best
+
+
+def default_target_file(config: dict, project: str, folder: str) -> str:
+    """The env file to write for ``folder`` inside ``project``, relative to the project."""
+    sub = _sub_of(project, folder) or ""
+    if not sub:
+        registered = registered_projects(config)
+        key = _find_registered(registered, project)
+        default = registered[key].get("default_file") if key is not None else None
+        if isinstance(default, str) and default and default != ".env":
+            try:
+                return pushkey_projectfs.validate_env_relpath(default)
+            except pushkey_projectfs.ProjectPathError:
+                pass
+    name = ".env.local" if _has_framework_config(folder) else ".env"
+    return f"{sub}/{name}" if sub else name
+
+
+def names_to_fill(vault: dict, project: str, file: str) -> list[str]:
+    """Template names (.env.example, then .env.sample, beside ``file``) not yet filled; names only."""
+    relpath = _norm_file(file)
+    folder = str(Path(project, *relpath.split("/")[:-1]))
+    present = set(_env_names(project, relpath))
+    for entry in (vault or {}).values():
+        for conn in _connections(entry):
+            conn_project = conn.get("project")
+            if isinstance(conn_project, str) and _path_key(conn_project) == _path_key(project):
+                present.add(conn.get("var"))
+    names: list[str] = []
+    for template in _TEMPLATE_FILES:
+        for name in _env_names(folder, template):
+            if name not in present and name not in names:
+                names.append(name)
+    return names
+
+
 def suggest(
     vault: dict,
     config: dict,
