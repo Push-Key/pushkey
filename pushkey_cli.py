@@ -991,6 +991,17 @@ def _add_here(args, vault, password, vault_key, scopes):
     return _add_here_save(args, vault, password, vault_key, scopes, plan, project)
 
 
+def _forget_registration(project):
+    """Remove only the config record: a key's older allowlist link to the folder stays (final re-review N1)."""
+
+    def remove(config):
+        key = _pc._find_registered(_pc.registered_projects(config), project)
+        if key is not None:
+            del config["projects"][key]
+
+    _pc.pushkey_vault.update_config(remove)
+
+
 def _undo_registration(project, folder, password, vault_key):
     """Unregister a folder this run registered, unless a key is connected to it by now; never raises."""
     try:
@@ -1001,7 +1012,7 @@ def _undo_registration(project, folder, password, vault_key):
             for conn in _connections_of(entry)
         ):
             return
-        _pc.unregister_project(project, vault_key=vault_key, password=password)
+        _forget_registration(project)
     except Exception as error:
         code = error.code if isinstance(error, _pc.ConnectError) else type(error).__name__
         print(f"Could not undo registering {folder}: {code}", file=sys.stderr)
@@ -1763,6 +1774,7 @@ def _build_parser():
     p_menu_install.add_argument("--force", action="store_true", help="Install even from a .worktrees checkout")
     menu_sub.add_parser("remove", help="Remove the entry")
     menu_sub.add_parser("status", help="Show whether the entry is installed")
+    parser.add_command_parser = p_add  # _check_add_usage reports through the add subcommand
     return parser
 
 
@@ -1793,6 +1805,7 @@ def _check_add_usage(parser, args):
     """The ``add`` option rules argparse cannot state; exits 2 through ``parser.error``."""
     if args.command != "add":
         return
+    parser = getattr(parser, "add_command_parser", parser)  # errors read "pushkey add: error: ..." as before
     if args.here:
         if args.project:
             parser.error("--here cannot be combined with --project")

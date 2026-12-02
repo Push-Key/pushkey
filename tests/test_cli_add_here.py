@@ -1325,6 +1325,25 @@ def test_here_pre_registered_project_stays_registered_after_an_error_exit(world,
     assert pc.nearest_registered(load_config(), str(world.folder)) is not None
 
 
+def test_here_undo_keeps_an_allowlist_link_made_before_this_run(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    world.put("LISTED", projects=[str(folder)])
+    feed(monkeypatch, ["", "MY_TOKEN"], [""])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == cli.EXIT_USAGE
+    assert pc.nearest_registered(load_config(), str(folder)) is None
+    assert world.disk()["LISTED"]["projects"] == [str(folder)]
+
+
+def test_add_without_name_reports_through_the_add_command(world, monkeypatch, capsys):
+    assert _main(monkeypatch, "add") == 2
+    err = capsys.readouterr().err
+    assert "pushkey add: error: the following arguments are required: name" in err
+    assert "usage: pushkey add" in err
+
+
 def test_here_registration_with_a_connection_is_kept_even_when_nothing_was_written(world, monkeypatch):
     folder = world.folder_named("newproj")
     monkeypatch.setattr(

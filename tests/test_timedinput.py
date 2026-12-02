@@ -167,6 +167,7 @@ def test_key_from_record_nonchar_is_one_nul_character():
     assert NONCHAR == "\x00"
 
 
+@pytest.mark.skipif(ti.sys.platform != "win32", reason="Win32 console structures: wintypes sizes differ elsewhere")
 def test_input_record_layout():
     import ctypes
 

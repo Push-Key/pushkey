@@ -849,10 +849,10 @@ def test_popup_timeout_in_a_registered_project_keeps_it_registered(world, monkey
 def test_popup_failed_undo_says_so_and_keeps_the_original_outcome(world, monkeypatch, capsys, keys, waits):
     folder = _new_folder(world)
 
-    def refuse(path, **kwargs):
+    def refuse(path):
         raise pc.ConnectError("project_not_registered", {"project": path})
 
-    monkeypatch.setattr(pc, "unregister_project", refuse)
+    monkeypatch.setattr(cli, "_forget_registration", refuse)
     keys.type("\r")
     keys.idle()
 
