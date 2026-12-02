@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import pushkey_cli as cli
 import pushkey_winmenu
 from pushkey_winmenu import (
     LABEL,
@@ -190,4 +191,186 @@ def test_real_registry_roundtrip():
         assert reg.get_value(r"Entry\command", "") is None
         assert reg.delete_tree("Entry") is False
     finally:
-        reg.delete_tree("")
+        reg.delete_tree("Entry")
+        _delete_test_roots(root)
+
+
+def _delete_test_roots(root):
+    """Remove the throwaway root and, when empty, its PushkeyTests parent (never under Classes)."""
+    import winreg
+
+    assert root.startswith("Software\\PushkeyTests\\")
+    parent = "Software\\PushkeyTests"
+    for path in (root, parent):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as handle:
+                if winreg.QueryInfoKey(handle)[0] != 0:
+                    continue
+        except FileNotFoundError:
+            continue
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="real registry")
+def test_real_registry_roundtrip_leaves_no_parent_key():
+    import winreg
+
+    def parent_subkeys():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\PushkeyTests") as handle:
+                return winreg.QueryInfoKey(handle)[0]
+        except FileNotFoundError:
+            return None
+
+    test_real_registry_roundtrip()
+    count = parent_subkeys()
+    assert count is None or count > 0
+
+
+class _ExplodingWinreg:
+    """A stand-in winreg: any registry access fails the test."""
+
+    HKEY_CURRENT_USER = 0
+    KEY_READ = KEY_WRITE = KEY_SET_VALUE = REG_SZ = 0
+
+    def __getattr__(self, name):
+        raise AssertionError(f"winreg.{name} used")
+
+
+@pytest.mark.parametrize(
+    "root,key",
+    [
+        ("", ""),
+        ("", "Software"),
+        ("", r"Software\Classes"),
+        ("", r"Software\Classes\Directory"),
+        ("Software", ""),
+        (r"Software\PushkeyTests", ""),
+        (r"Software\PushkeyTests\abc", ""),
+    ],
+)
+def test_delete_tree_refuses_short_paths(monkeypatch, root, key):
+    monkeypatch.setitem(sys.modules, "winreg", _ExplodingWinreg())
+    assert WinRegistry(root=root).delete_tree(key) is False
+
+
+# ---- the `pushkey menu` command ------------------------------------------------
+
+
+def _exit_code(call):
+    try:
+        call()
+    except SystemExit as stop:
+        return stop.code
+    except Exception as exc:  # noqa: BLE001 - reported as a failed assertion by the caller
+        return repr(exc)
+    return 0
+
+
+def _main(monkeypatch, *argv):
+    monkeypatch.setattr(cli.sys, "argv", ["pushkey", *argv])
+    return _exit_code(cli.main)
+
+
+@pytest.fixture
+def menu_env(monkeypatch):
+    """A FakeRegistry behind `_menu_registry`, Windows support on, a fixed install target."""
+    reg = FakeRegistry()
+    monkeypatch.setattr(cli, "_menu_registry", lambda: reg)
+    monkeypatch.setattr(pushkey_winmenu, "supported", lambda: True)
+    monkeypatch.setattr(pushkey_winmenu, "default_target", lambda: (PY, SCRIPT, r"D:\My Projects\café\pushkey.ico"))
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    return reg
+
+
+def test_cli_menu_outside_windows(monkeypatch, capsys):
+    reg = FakeRegistry()
+    monkeypatch.setattr(cli, "_menu_registry", lambda: reg)
+    monkeypatch.setattr(pushkey_winmenu, "supported", lambda: False)
+    assert _main(monkeypatch, "menu", "status") == 2
+    assert "The Explorer menu is Windows only." in capsys.readouterr().err
+    assert reg.values == {}
+
+
+def test_cli_menu_does_not_unlock(monkeypatch, menu_env):
+    def fail(*args, **kwargs):
+        raise AssertionError("asked for a password / opened the vault")
+
+    monkeypatch.setattr(cli.getpass, "getpass", fail)
+    monkeypatch.setattr(cli, "_open_vault", fail)
+    monkeypatch.setenv("PUSHKEY_MASTER", "")
+    assert _main(monkeypatch, "menu", "status") == 0
+    assert _main(monkeypatch, "menu", "install") == 0
+    assert _main(monkeypatch, "menu", "remove") == 0
+
+
+def test_cli_menu_install_prints_keys_and_command(monkeypatch, menu_env, capsys):
+    assert _main(monkeypatch, "menu", "install") == 0
+    out = capsys.readouterr().out
+    for key in MENU_KEYS.values():
+        assert key in out
+    assert menu_command("%1", executable=PY, script=SCRIPT) in out
+    assert menu_command("%V", executable=PY, script=SCRIPT) in out
+    assert "Smart App Control" not in out
+    assert sorted(k[0] for k in menu_env.values if k[1] == "") == sorted(
+        [*MENU_KEYS.values(), *(k + r"\command" for k in MENU_KEYS.values())]
+    )
+
+
+def test_cli_menu_install_frozen_warns_about_smart_app_control(monkeypatch, menu_env, capsys):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert _main(monkeypatch, "menu", "install") == 0
+    out = capsys.readouterr().out
+    assert out.count("Smart App Control") == 1
+
+
+def test_cli_menu_install_from_worktree_needs_force(monkeypatch, menu_env, capsys):
+    wt_script = r"D:\repo\.worktrees\feat\pushkey_cli.py"
+    monkeypatch.setattr(pushkey_winmenu, "default_target", lambda: (PY, wt_script, PY))
+    assert _main(monkeypatch, "menu", "install") == 2
+    assert "--force" in capsys.readouterr().err
+    assert menu_env.values == {}
+    assert _main(monkeypatch, "menu", "install", "--force") == 0
+    assert menu_env.get_value(MENU_KEYS["folder"], "") == LABEL
+
+
+def test_cli_menu_status_then_remove(monkeypatch, menu_env, capsys):
+    assert _main(monkeypatch, "menu", "status") == 0
+    assert "not installed" in capsys.readouterr().out
+    assert _main(monkeypatch, "menu", "install") == 0
+    capsys.readouterr()
+    assert _main(monkeypatch, "menu", "status") == 0
+    out = capsys.readouterr().out
+    assert "not installed" not in out
+    assert menu_command("%1", executable=PY, script=SCRIPT) in out
+    assert menu_command("%V", executable=PY, script=SCRIPT) in out
+    assert _main(monkeypatch, "menu", "remove") == 0
+    out = capsys.readouterr().out
+    for key in MENU_KEYS.values():
+        assert key in out
+    assert menu_env.values == {}
+    assert _main(monkeypatch, "menu", "status") == 0
+    assert "not installed" in capsys.readouterr().out
+    assert _main(monkeypatch, "menu", "remove") == 0
+    assert "not installed" in capsys.readouterr().out
+
+
+def test_cli_menu_install_rolls_back_when_a_write_fails(monkeypatch, menu_env, capsys):
+    calls = []
+    real_set = menu_env.set_value
+
+    def flaky(key, name, value):
+        calls.append((key, name))
+        if len(calls) == 3:
+            raise OSError("registry is locked")
+        real_set(key, name, value)
+
+    monkeypatch.setattr(menu_env, "set_value", flaky)
+    assert _main(monkeypatch, "menu", "install") == 1
+    assert "registry is locked" in capsys.readouterr().err
+    assert menu_env.values == {}
+
+
+def test_menu_is_listed_for_completion_and_has_no_scope():
+    assert "menu" in cli.CLI_COMMANDS
+    assert "menu" not in cli._COMMAND_SCOPES

@@ -74,11 +74,11 @@ class WinRegistry:
         return value
 
     def delete_tree(self, key: str) -> bool:
+        path = self._path(key)
+        if len([part for part in path.split("\\") if part]) < 4:
+            return False
         import winreg
 
-        path = self._path(key)
-        if not path:
-            return False
         return self._delete(winreg, path)
 
     def _delete(self, winreg, path: str) -> bool:

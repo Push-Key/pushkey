@@ -27,6 +27,7 @@ from pushkey_crypto import generate_recovery_code, log_event
 import pushkey_connect as _pc
 import pushkey_connect_migrate as _pcm
 import pushkey_projectfs as _pfs
+import pushkey_winmenu as _wm
 from pushkey_providers import PROVIDERS, detect_provider, days_since, health_status
 from pushkey_vault import (
     ConfigUnreadableError, load_config, load_vault, load_vault_with_key, save_vault, save_vault_with_key,
@@ -55,7 +56,7 @@ EXIT_INTERRUPTED = 130
 CLI_COMMANDS = [
     "add", "get", "list", "rotate", "set-backup", "delete", "status",
     "inject", "import", "connect", "where", "sync", "project",
-    "init", "app", "completion",
+    "init", "app", "completion", "menu",
 ]
 
 CLI_ONBOARDING_MARKER = ".cli_onboarding_seen"
@@ -1353,6 +1354,48 @@ def cmd_import(args, vault, password, vault_key=None):
     print(f"Imported {added} key(s), skipped {skipped} existing")
 
 
+def _menu_registry():
+    return _wm.WinRegistry()
+
+
+def cmd_menu(args):
+    """`pushkey menu install | remove | status`: the Explorer entry; never unlocks the vault."""
+    if not _wm.supported():
+        print("The Explorer menu is Windows only.", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    registry = _menu_registry()
+    if args.menu_command == "install":
+        executable, script, icon = _wm.default_target()
+        try:
+            written = _wm.install(registry, executable=executable, script=script, icon=icon, force=args.force)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        except OSError as exc:
+            _wm.remove(registry)
+            print(f"Error: could not write the Explorer menu entry: {exc}", file=sys.stderr)
+            sys.exit(EXIT_ERROR)
+        for which, key in _wm.MENU_KEYS.items():
+            command = _wm.menu_command(_wm.PLACEHOLDERS[which], executable=executable, script=script)
+            print(f"Installed HKCU\\{key}")
+            print(f"  runs: {command}")
+        if getattr(sys, "frozen", False):
+            print("Warning: Smart App Control may block an unsigned Pushkey exe from starting.")
+        return
+    if args.menu_command == "remove":
+        removed = _wm.remove(registry)
+        if not removed:
+            print("The Explorer menu entry is not installed.")
+        for key in removed:
+            print(f"Removed HKCU\\{key}")
+        return
+    for key, command in _wm.status(registry).items():
+        if command is None:
+            print(f"HKCU\\{key}: not installed")
+        else:
+            print(f"HKCU\\{key}: {command}")
+
+
 def cmd_completion(args):
     commands = " ".join(CLI_COMMANDS)
     if args.shell == "bash":
@@ -1492,6 +1535,12 @@ def _build_parser():
     sub.add_parser("app", help="Launch web UI in browser")
     p_completion = sub.add_parser("completion", help="Print shell completion script")
     p_completion.add_argument("shell", choices=["bash", "powershell"])
+    p_menu = sub.add_parser("menu", help="Windows Explorer right-click entry \"Add key with Pushkey\"")
+    menu_sub = p_menu.add_subparsers(dest="menu_command", required=True)
+    p_menu_install = menu_sub.add_parser("install", help="Add the entry for this user (no admin rights)")
+    p_menu_install.add_argument("--force", action="store_true", help="Install even from a .worktrees checkout")
+    menu_sub.add_parser("remove", help="Remove the entry")
+    menu_sub.add_parser("status", help="Show whether the entry is installed")
     return parser
 
 
@@ -1558,6 +1607,9 @@ def main():
 
     if args.command == "completion":
         return cmd_completion(args)
+
+    if args.command == "menu":
+        return cmd_menu(args)
 
     if args.command == "add":
         _check_add_usage(parser, args)
