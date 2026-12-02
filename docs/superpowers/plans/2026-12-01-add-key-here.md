@@ -15,6 +15,7 @@
 - Work in `D:/aware/bots/pushkey/.worktrees/add-key-here` on `feat/add-key-here` (base `45415b7`, PR #26 head). Python: `PY=D:/aware/bots/pushkey/.venv/Scripts/python.exe`, run from the worktree root.
 - No new dependencies. `requires-python = ">=3.12"`.
 - Commits as `pushkeydev <pushkeydev@gmail.com>`, named paths only (`git commit -m "..." -- path...`), no AI attribution or co-author lines (AGENTS.md).
+- The harness may tell a session to end commit messages with a `Co-Authored-By: Claude` line; AGENTS.md overrides it in this repo. After each commit, `git log -1 --format=%B` shows no attribution line.
 - Commit gate: before a code commit, `python C:/Users/aware/.claude/scripts/verified.py run -- $PY -m pytest <the task's verify list> -q`; a commit adding a new test file also needs `python C:/Users/aware/.claude/scripts/verified.py red -- $PY -m pytest <that file> -q` seen failing by assertion first. Stage in one call, commit in the next (the gate classifies before a chained `git add` runs).
 - RED must fail on assertions: create new modules first with the final signatures and placeholder bodies that return an empty value (`""`, `None`, `[]`, `False`), never `raise NotImplementedError`. Exception tests use a catch-and-return helper plus `assert isinstance(err, X)`, not `pytest.raises` (mutate.py reads "DID NOT RAISE" as a non-assertion failure).
 - A secret value never appears in argv, the registry, a log line, the console title or stdout/stderr. Hidden prompts echo nothing.
@@ -133,7 +134,7 @@ def test_names_to_fill_subfolder_template():        proj/web/.env.example: E →
 ### Task 3: `pushkey add --here` for a new key
 
 **Files:**
-- Modify: `pushkey_cli.py`: `_build_parser` add subparser (`:1240-1247`), `_scopes_needed` (`:504`), `_get_password` (`:352`), `_ask_yes` (`:686`), `_connect_flow` (`:749`), `cmd_add` (`:826`), `_run_command` (`:1312`), `main` (`:1336`)
+- Modify: `pushkey_cli.py`: `_build_parser` add subparser (`:1240-1247`), `_scopes_needed` (`:504`), `_get_password` (`:352`), `_ask_yes` (`:686`), `_connect_flow` (`:749`), `cmd_add` (`:826`), `_run_command` (`:1312`), `main` (`:1336`), `_shell_delegate` (`:2123`)
 - Test: `tests/test_cli_add_here.py`
 
 **Interfaces:**
@@ -146,10 +147,14 @@ def test_names_to_fill_subfolder_template():        proj/web/.env.example: E →
   - `def _clean_folder_arg(raw: str) -> str`: strip one trailing `"`; a bare drive (`"D:"`) becomes `"D:\\"`.
   - `@dataclass class _HerePlan: folder: str; project: Optional[str]; sub: str; register: bool; deferred: bool`
   - `def _here_resolve(args) -> _HerePlan`: called by `main()` before `_open_vault` when `args.command == "add" and args.here`; prints the `Folder` line, then per spec 5.2 step 2 (exact folder → `Project` line; ancestor → the two-choice question, Enter = 1; none → the register question, "n" prints `Cancelled.` and exits `EXIT_ERROR`; config not migrated → `deferred=True`, no question yet). Stored as `args.here_plan`.
-  - `def _add_here(args, vault, password, vault_key) -> bool`: spec 5.2 steps 2 (when deferred), 4-9: register if planned (core errors via `_connect_error_exit`), `file = default_target_file(...)`, name from `args.name` or `_pick_name`, existing key → Task 4's `_existing_key_flow` (until Task 4 lands: print the existing error and return False), value via `_PROMPTS.secret(f"Value for {key} (hidden): ")` (empty → error exit `EXIT_USAGE`), then `_connect_flow` with `args.project`, `args.file`, `args.as_var` set. Returns True only when the env file in this project now holds the value (`result.written`); connected-but-not-written (for example `file_tracked_by_git`), a cancel or an error returns False, so the popup pauses.
+  - Registration gate (the master-only rule of `pushkey project`, `_MASTER_ONLY_COMMANDS` `:501`; the mock told the owner a token cannot register folders): registering needs a master-password unlock. `_here_resolve` checks `_get_agent_token(args)` (`:363`): with a token, an unregistered folder asks nothing, and a subfolder still gets the two-choice question but choice 2 is refused; the refusal prints `Registering a folder needs the master password. Run: pushkey project add "{folder}"` and exits `EXIT_AUTH`. `_add_here` repeats the check after unlock (`scopes is not None and plan.register`), which covers a `pk_agent_` token typed at the password prompt. Nothing is saved in either case.
+  - Shell: `_shell_delegate` refuses a parsed `add` with `here` set: prints `add --here runs from a folder window, not inside the shell.` and returns.
+  - `def _add_here(args, vault, password, vault_key, scopes) -> bool` (`scopes`: None for a master-password unlock, a tuple for a token, as `_run_command` gets it): spec 5.2 steps 2 (when deferred), 4-9: register if planned and allowed (core errors via `_connect_error_exit`), `file = default_target_file(...)`, name from `args.name` or `_pick_name`, existing key → Task 4's `_existing_key_flow` (until Task 4 lands: print the existing error and return False), value via `_PROMPTS.secret(f"Value for {key} (hidden): ")` (empty → error exit `EXIT_USAGE`), then `_connect_flow` with `args.project`, `args.file`, `args.as_var` set. Returns True only when the env file in this project now holds the value (`result.written`); connected-but-not-written (for example `file_tracked_by_git`), a cancel or an error returns False, so the popup pauses.
   - `def _pick_name(vault: dict, project: str, file: str) -> str`: the numbered list and `Key name [1]: ` / `Key name: `.
   - Name rule: vault key = `name.upper()`; variable = the name as typed or as listed (pass `as_var` only when it differs from the key).
-  - `_connect_flow` returns the `ConnectResult`, or None when cancelled. `cmd_add` returns `_add_here(...)` when `args.here`. `_run_command` returns the handler's value.
+  - `_connect_flow` returns the `ConnectResult`, or None when cancelled. `cmd_add` takes `scopes=None` as a keyword (`_run_command` passes it, as it does for `rotate`) and returns `_add_here(...)` when `args.here`. `_run_command` returns the handler's value.
+
+- [ ] **Step 0: Stub the new names** in `pushkey_cli.py` so RED fails on assertions, not AttributeError: `_clean_folder_arg` returns `""`, `_HerePlan` with its fields, `_here_resolve` returns None, `_pick_name` returns `""`, `_add_here` returns False. Parser options are not added yet (the `_main` tests then fail on the exit-code assertion).
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_cli_add_here.py`, reusing the `_World` / `isolated` pattern of `tests/test_cli_connect.py:43-107` (team tier, cheap KDF, `PUSHKEY_MASTER` set) but with `_stdin_is_interactive` True and a `feed(monkeypatch, lines, secrets)` helper patching `builtins.input` and `cli.getpass.getpass`. Run through `_main(monkeypatch, "add", "--here", "--folder", str(folder), ...)`.
 
@@ -170,6 +175,10 @@ def test_add_without_name_and_without_here_is_a_usage_error:   _main("add") == 2
 def test_here_with_project_is_a_usage_error:                   == 2
 def test_folder_without_here_is_a_usage_error:                 == 2
 def test_token_without_inject_cannot_use_here:                 token ["write"] → EXIT_AUTH; err names 'inject'
+def test_token_cannot_register_via_here:                       unregistered folder; token ["write", "inject"] → EXIT_AUTH; input never called; load_config() and disk vault unchanged
+def test_token_cannot_register_subfolder_via_choice_2:         token ["write", "inject"]; lines ["2"] → EXIT_AUTH; web not registered; disk vault unchanged
+def test_token_can_save_to_registered_project:                 token ["write", "inject"]; lines ["MY_TOKEN", "y"]; secrets ["v1"] → 0; .env has MY_TOKEN
+def test_shell_refuses_add_here:                               _shell with "add --here --folder <folder>" (feed ended as the existing _shell tests end it) → output has "not inside the shell"; nothing written
 def test_here_never_prints_the_value:                          capsys out+err do not contain the secret
 def test_clean_folder_arg_drive_root():                         assert cli._clean_folder_arg('D:"') == "D:\\"
 def test_clean_folder_arg_plain():                              assert cli._clean_folder_arg(r"C:\a b\c") == r"C:\a b\c"
@@ -229,13 +238,13 @@ def test_choice_4_cancels:                                     lines [..., "4"] 
 - Produces:
   - `class _TimedPrompts` with `secret`/`line` calling `pushkey_timedinput.read_line(prompt, hidden=..., timeout=self.timeout)`.
   - `_open_vault(args, tries: int = 1)`: when the password came from the prompt (not `PUSHKEY_MASTER`/`--password`/token) and is wrong, prints `Wrong master password. Try again.` and asks again until `tries` is used up; then the existing `Error: wrong master password` and `EXIT_AUTH`.
-  - `def _run_popup(args, body) -> NoReturn`: when `not pushkey_timedinput.available()`: prints `--popup needs a Windows console; running without timers.` and returns `body()` plainly. Else sets `_PROMPTS = _TimedPrompts(args.idle_timeout or 120)`, runs `body()` (which unlocks with `tries=3`), and maps the outcome: True → `Closing in 5 s. Press any key to keep it open.`, `wait_any_key(5)`; a key → `Press any key to close.`, `wait_any_key(None)`; exit 0. `InputTimeout` → `No input for {n} s. Nothing was saved. Closing.`, exit 1, no wait. `InputCancelled`/`KeyboardInterrupt` → `Cancelled.`, pause, exit 1. `SystemExit(code)` or a False/None result → `Press any key to close.`, `wait_any_key(None)`, exit with that code (1 when 0/None but not saved). Any other exception → `Error: {type}: {message}` (never a value), pause, exit 1. `{n}` printed without a trailing `.0`.
+  - `def _run_popup(args, body) -> NoReturn`: when `not pushkey_timedinput.available()`: prints `--popup needs a Windows console; running without timers.` and returns `body()` plainly. Else sets `_PROMPTS = _TimedPrompts(args.idle_timeout or 120)` (the previous value restored in a `finally`, so no later call or test inherits timed prompts), runs `body()` (which unlocks with `tries=3`), and maps the outcome: True → `Closing in 5 s. Press any key to keep it open.`, `wait_any_key(5)`; a key → `Press any key to close.`, `wait_any_key(None)`; exit 0. `InputTimeout` → `No input for {n} s. Nothing was saved. Closing.`, exit 1, no wait. `InputCancelled`/`KeyboardInterrupt` → `Cancelled.`, pause, exit 1. `SystemExit(code)` or a False/None result → `Press any key to close.`, `wait_any_key(None)`, exit with that code (1 when 0/None but not saved). Any other exception → `Error: {type}: {message}` (never a value), pause, exit 1. `{n}` printed without a trailing `.0`.
   - `main()` routes `add` with `args.popup` through `_run_popup`.
 
 - [ ] **Step 1: Write the failing tests** (`tests/test_cli_popup.py`; patch `pushkey_timedinput.available` → True, `_next_key` from a feed of characters and `None`s, and `wait_any_key` with a recorder that returns a queued answer; `PUSHKEY_MASTER` deleted where the password prompt is under test).
 
 ```python
-def test_popup_success_counts_down_and_exits_0:      keys for "1\r", value "\r", "y\r"; wait answers [False] → 0; out has "Closing in 5 s."; .env written
+def test_popup_success_counts_down_and_exits_0:      keys for "1\r", value "sk-test-1\r", "y\r"; wait answers [False] → 0; out has "Closing in 5 s."; .env written
 def test_popup_key_during_countdown_then_waits:      wait answers [True, True] → recorder saw [5, None]
 def test_popup_timeout_saves_nothing_and_does_not_wait: feed [None] at the name prompt → 1; out has "No input for 120 s. Nothing was saved. Closing."; recorder empty; disk vault unchanged
 def test_popup_idle_timeout_option:                   "--idle-timeout", "5" → out has "No input for 5 s."
@@ -309,4 +318,4 @@ def test_real_registry_roundtrip():         WinRegistry(root=fr"Software\Pushkey
 - [ ] **Step 4: Walk-away case.** Same command plus `--idle-timeout 5`, send only the password. Expected: the process exits 1 within about 6 s of the last key; the vault has no new key.
 - [ ] **Step 5: Install the real menu** — `$PY pushkey_cli.py menu install --force`, then `reg query "HKCU\Software\Classes\Directory\shell\PushkeyAddKey\command"` and `...\Background\shell\PushkeyAddKey\command`. Expected: both commands point at this worktree's `pushkey_cli.py` and end `--folder "%1"` / `"%V"`. Leave installed.
 - [ ] **Step 6: Final review** of the whole branch (`git diff 45415b7..HEAD`) by a fresh reviewer, focused on the secret-handling rules in Global Constraints and the Review Focus list; fix findings through the small-fix lane or a fresh fix agent.
-- [ ] **Step 7: Hand-over** — report: suite line, screenshots, the installed menu, and the owner's check (right-click an existing project in Explorer → "Show more options" → "Add key with Pushkey", add `PUSHKEY_TEST_KEY`, then delete it) marked as not verified by the builder. Ledger line.
+- [ ] **Step 7: Hand-over** — report: suite line, screenshots, the installed menu, and the owner's check (right-click an existing project in Explorer → "Show more options" → "Add key with Pushkey", add `PUSHKEY_TEST_KEY`, then delete it) marked as not verified by the builder; and the follow-up: the installed menu points at this worktree's `pushkey_cli.py`, so after merge run `menu install` from the main checkout (or `menu remove`) before the worktree is removed. Ledger line.

@@ -268,6 +268,9 @@ Everything in the add-and-connect spec, section 5.7, plus:
 - the menu command carries only the folder path, quoted;
 - a timeout or cancel saves nothing; partially typed input is dropped;
 - no new place stores the master password.
+- registering a folder (a new project, or subfolder choice 2) needs a master-password unlock,
+  as `pushkey project` does; under an agent token it is refused and nothing is saved (my call
+  after the plan review: the unlock mock already said a token cannot register folders).
 
 ### 5.7 Tests (each written failing first)
 
