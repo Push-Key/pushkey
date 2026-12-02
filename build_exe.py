@@ -23,6 +23,8 @@ SUBMODULES = [
     "pushkey_projectfs",
     "pushkey_connect",
     "pushkey_connect_migrate",
+    "pushkey_timedinput",
+    "pushkey_winmenu",
 ]
 
 
