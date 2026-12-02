@@ -58,9 +58,23 @@ def test_no_key_before_deadline_times_out(keys):
     assert isinstance(err, ti.InputTimeout) and err.seconds == 120
 
 
-def test_special_key_prefix_is_ignored(keys):
-    keys(["\xe0", "H", "a", "\r"])
+def test_a_key_without_a_character_is_ignored(keys):
+    keys(["\x00", "a", "\r"])
     assert ti.read_line("P: ", hidden=False, timeout=5, stream=io.StringIO()) == "a"
+
+
+def test_a_grave_is_kept_in_a_hidden_value(keys):
+    keys(["a", "\xe0", "b", "\r"])
+    assert ti.read_line("V: ", hidden=True, timeout=5, stream=io.StringIO()) == "a\xe0b"
+
+
+def test_a_grave_then_enter_ends_the_line(keys):
+    keys(["\xe0", "\r", None])
+    try:
+        got = ti.read_line("V: ", hidden=True, timeout=5, stream=io.StringIO())
+    except ti.InputTimeout:
+        got = "timed out: Enter was swallowed"
+    assert got == "\xe0"
 
 
 def test_long_pasted_value_kept_exactly(keys):
@@ -105,23 +119,59 @@ def test_flush_keys_with_nothing_pending_returns_0(monkeypatch):
     assert ti.flush_keys() == 0
 
 
-def test_wait_any_key_consumes_the_scan_code_of_an_arrow_key(monkeypatch):
-    queue, deadlines = _feed(monkeypatch, ["\xe0", "H"])
+def test_wait_any_key_counts_an_arrow_key_after_one_read(monkeypatch):
+    queue, deadlines = _feed(monkeypatch, ["\x00", "x"])
     assert ti.wait_any_key(5) is True
-    assert queue == []
-    assert len(deadlines) == 2 and all(deadline is not None for deadline in deadlines)
+    assert queue == ["x"]
+    assert len(deadlines) == 1 and deadlines[0] is not None
 
 
-def test_wait_any_key_consumes_the_scan_code_of_a_function_key(monkeypatch):
-    queue, _ = _feed(monkeypatch, ["\x00", ";"])
+def test_wait_any_key_counts_a_typed_a_grave_after_one_read(monkeypatch):
+    queue, _ = _feed(monkeypatch, ["\xe0", "x"])
     assert ti.wait_any_key(None) is True
-    assert queue == []
+    assert queue == ["x"]
 
 
-def test_wait_any_key_prefix_without_a_scan_code_still_counts_as_a_key(monkeypatch):
-    queue, _ = _feed(monkeypatch, ["\xe0", None])
-    assert ti.wait_any_key(5) is True
-    assert queue == []
+NONCHAR = ti.NONCHAR
+
+
+@pytest.mark.parametrize(
+    "name, record, expected",
+    [
+        ("letter_down", (1, True, 0x41, "a"), "a"),
+        ("enter_down", (1, True, 0x0D, "\r"), "\r"),
+        ("a_grave_down", (1, True, 0x30, "\xe0"), "\xe0"),
+        ("left_arrow_down", (1, True, 0x25, "\x00"), NONCHAR),
+        ("function_key_down", (1, True, 0x70, "\x00"), NONCHAR),
+        ("shift_down", (1, True, 0x10, "\x00"), None),
+        ("ctrl_down", (1, True, 0x11, "\x00"), None),
+        ("alt_down", (1, True, 0x12, "\x00"), None),
+        ("capslock_down", (1, True, 0x14, "\x00"), None),
+        ("left_win_down", (1, True, 0x5B, "\x00"), None),
+        ("right_win_down", (1, True, 0x5C, "\x00"), None),
+        ("numlock_down", (1, True, 0x90, "\x00"), None),
+        ("scrolllock_down", (1, True, 0x91, "\x00"), None),
+        ("letter_up", (1, False, 0x41, "a"), None),
+        ("arrow_up", (1, False, 0x25, "\x00"), None),
+        ("alt_up_with_char", (1, False, 0x12, "é"), "é"),
+        ("alt_up_without_char", (1, False, 0x12, "\x00"), None),
+        ("mouse_event", (2, True, 0x41, "a"), None),
+        ("focus_event", (16, True, 0x00, "\x00"), None),
+    ],
+)
+def test_key_from_record_table(name, record, expected):
+    assert ti._key_from_record(*record) == expected
+
+
+def test_key_from_record_nonchar_is_one_nul_character():
+    assert NONCHAR == "\x00"
+
+
+def test_input_record_layout():
+    import ctypes
+
+    assert ctypes.sizeof(ti.INPUT_RECORD) == 20
+    assert ctypes.sizeof(ti.KEY_EVENT_RECORD) == 16
 
 
 def test_deadline_resets_on_each_key(monkeypatch):
@@ -141,6 +191,6 @@ def test_deadline_resets_on_each_key(monkeypatch):
 
 def test_hidden_backspace_and_special_keys_echo_nothing(keys):
     out = io.StringIO()
-    keys(["s", "\x08", "\xe0", "H", "k", "\r"])
+    keys(["s", "\x08", "\x00", "k", "\r"])
     assert ti.read_line("V: ", hidden=True, timeout=5, stream=out) == "k"
     assert out.getvalue() == "V: \n"
