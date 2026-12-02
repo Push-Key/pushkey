@@ -77,3 +77,25 @@ def test_wait_any_key_true_on_key(keys):
 def test_wait_any_key_false_on_timeout(keys):
     keys([None])
     assert ti.wait_any_key(5) is False
+
+
+def test_deadline_resets_on_each_key(monkeypatch):
+    clock = iter([100.0, 200.0, 300.0])
+    monkeypatch.setattr(ti.time, "monotonic", lambda: next(clock))
+    seen = []
+    feed = iter(["a", "b", "\r"])
+
+    def record(deadline):
+        seen.append(deadline)
+        return next(feed)
+
+    monkeypatch.setattr(ti, "_next_key", record)
+    ti.read_line("P: ", hidden=True, timeout=5, stream=io.StringIO())
+    assert seen == [105.0, 205.0, 305.0]
+
+
+def test_hidden_backspace_and_special_keys_echo_nothing(keys):
+    out = io.StringIO()
+    keys(["s", "\x08", "\xe0", "H", "k", "\r"])
+    assert ti.read_line("V: ", hidden=True, timeout=5, stream=out) == "k"
+    assert out.getvalue() == "V: \n"
