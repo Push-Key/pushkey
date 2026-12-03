@@ -374,17 +374,53 @@ def test_here_subfolder_choice_2_registers_subfolder(world, monkeypatch):
 def test_here_subfolder_choice_2_free_tier_project_limit(world, monkeypatch, capsys):
     web = _web_folder(world)
     monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "free")
+    monkeypatch.delenv("PUSHKEY_MASTER")
     before = world.disk()
     projects_before = pc.registered_projects(load_config())
-    feed(monkeypatch, ["2", "WEB_KEY", "y"], [SECRET])
+    asked = feed(monkeypatch, ["2", "WEB_KEY", "y"], [SECRET])
 
     code = _here(monkeypatch, web)
 
+    err = capsys.readouterr().err
     assert code == cli.EXIT_USAGE
-    assert "project_limit" in capsys.readouterr().err
+    assert asked.secrets == []  # refused before the master password is asked
+    assert 'Your free plan allows 1 project, and "acme-web" is registered already.' in err
+    assert f'pushkey project remove "{world.project}"' in err
     assert world.disk() == before
     assert pc.registered_projects(load_config()) == projects_before
     assert world.read(".env.local", folder=web) is None
+
+
+def test_here_free_plan_full_refuses_a_new_folder_before_the_password(world, monkeypatch, capsys):
+    folder = world.folder_named("newproj")
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "free")
+    monkeypatch.delenv("PUSHKEY_MASTER")
+    before = world.disk()
+    asked = feed(monkeypatch, [], [])
+
+    code = _here(monkeypatch, folder)
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_USAGE
+    assert asked.lines == [] and asked.secrets == []  # no register question, no password
+    assert "This folder isn't a Pushkey project yet." in captured.out
+    assert 'Your free plan allows 1 project, and "acme-web" is registered already.' in captured.err
+    assert f'pushkey project remove "{world.project}"' in captured.err
+    assert "upgrade" in captured.err
+    assert pc.nearest_registered(load_config(), str(folder)) is None
+    assert world.disk() == before
+
+
+def test_here_plan_with_room_still_asks_to_register(world, monkeypatch):
+    folder = world.folder_named("newproj")
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "starter")  # 3 projects, 1 used
+    asked = feed(monkeypatch, ["", "MY_TOKEN", "y"], [SECRET])
+
+    code = _here(monkeypatch, folder)
+
+    assert code == 0
+    assert asked.lines[0] == 'Register it as "newproj"? [Y/n] '
+    assert pc.nearest_registered(load_config(), str(folder)) is not None
 
 
 # -- a store that is not migrated yet ---------------------------------------------------------

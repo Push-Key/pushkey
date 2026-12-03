@@ -856,6 +856,28 @@ def _is_drive_or_home(folder):
         return False
 
 
+def _require_project_room(config):
+    """Before any question or password: a full plan says so in plain words and exits 2."""
+    registered = list(_pc.registered_projects(config))
+    if _pc.pushkey_tiers.within_limit("max_projects", len(registered)):
+        return
+    limit = _pc.pushkey_tiers.tier_limits().get("max_projects")
+    names = ", ".join(f'"{_project_label(config, path)}"' for path in registered)
+    plural = "" if limit == 1 else "s"
+    verb = "is" if len(registered) == 1 else "are"
+    print(
+        f"Your {_pc.pushkey_tiers.current_tier()} plan allows {limit} project{plural}, "
+        f"and {names} {verb} registered already.",
+        file=sys.stderr,
+    )
+    print(
+        "To use this folder, upgrade, or unregister a project first (its keys stay in the vault): "
+        f'pushkey project remove "{registered[0]}"',
+        file=sys.stderr,
+    )
+    sys.exit(EXIT_USAGE)
+
+
 def _here_decide(args, config, folder, token):
     """Spec 5.2 step 2: which project the folder belongs to, asking what must be asked."""
     folder_name = Path(folder).name or folder
@@ -872,6 +894,7 @@ def _here_decide(args, config, folder, token):
         print("This folder isn't a Pushkey project yet.")
         if token:
             _refuse_registering(folder)
+        _require_project_room(config)
         if not _ask_yes_default_yes(f'Register it as "{folder_name}"? [Y/n] '):
             print("Cancelled.")
             sys.exit(EXIT_ERROR)
@@ -897,6 +920,7 @@ def _here_decide(args, config, folder, token):
         if answer == "2":
             if token:
                 _refuse_registering(folder)
+            _require_project_room(config)
             return _HerePlan(folder, folder, "", True, False)
         print("Enter 1 or 2.")
 

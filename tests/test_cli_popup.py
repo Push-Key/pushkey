@@ -754,6 +754,23 @@ def _is_registered(folder):
     return pc.nearest_registered(load_config(), str(folder)) is not None
 
 
+def test_popup_free_plan_full_says_so_before_the_password_and_pauses(world, monkeypatch, capsys, keys, waits):
+    folder = _new_folder(world)
+    monkeypatch.setattr(pushkey_tiers, "current_tier", lambda: "free")
+    monkeypatch.delenv("PUSHKEY_MASTER")
+
+    code = _popup(monkeypatch, folder)
+
+    out = _text(capsys)
+    assert code == cli.EXIT_USAGE
+    assert not keys.starved  # no prompt read a key: no register question, no password
+    assert 'Your free plan allows 1 project, and "acme-web" is registered already.' in out
+    assert f'pushkey project remove "{world.project}"' in out
+    assert CLOSE in out
+    assert waits.seen == [None]  # the window stays open until a key press
+    assert not _is_registered(folder)
+
+
 def test_popup_timeout_after_registering_leaves_the_folder_unregistered(world, monkeypatch, capsys, keys, waits):
     folder = _new_folder(world)
     keys.type("\r")
