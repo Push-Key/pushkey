@@ -94,8 +94,11 @@ Call `unlock_vault` first — all other tools require an active session.
 | `rotate_key` | `(name, new_value)` | write | Update value + rotation timestamp |
 | `set_backup_key` | `(name, backup_value)` | write | Stage a backup value for dual-key rotation (Pro+, master password only) |
 | `rotate_to_backup` | `(name)` | write | Promote staged backup to active (Pro+, master password only) |
-| `assign_key` | `(key_name, project_path)` | write | Link a key to a project path |
-| `inject_env` | `(project_path, keys?)` | inject | Write keys to `.env` and add `.env` to `.gitignore` |
+| `assign_key` | `(key_name, project_path)` | write | Connect a key to a registered project with the default file and variable; nothing is written to the file until `inject_env` or a sync |
+| `preview_connection` | `(name, project_path, file?, var?)` | read | Show what connecting would do: the exact confirmation line, whether the file changes, and which extra confirmations are needed. Names and paths only; never returns a value |
+| `connect_key` | `(name, project_path, file?, var?, confirm?)` | write + inject | Connect an existing key to a registered project file and write it there. The secret is never passed in. `confirm` takes `env_mismatch` / `public_prefix` and only after a person has seen the preview |
+| `key_usage` | `(name)` | read | List the project files a key is connected to and whether each is up to date (no values) |
+| `inject_env` | `(project_path, keys?)` | inject | Write the project's connected variables to their files (connected values are replaced, other lines are left alone) and list each file in `.gitignore`. Without `keys`, every key connected to the project; a key that is not connected is an error |
 | `create_agent_token` | `(name, scopes)` | master password only | Mint a scoped `pk_agent_...` token |
 | `list_agent_tokens` | `()` | — | List token metadata (no values) |
 | `revoke_agent_token` | `(token_id)` | master password only | Revoke a token immediately |
@@ -106,9 +109,15 @@ Call `unlock_vault` first — all other tools require an active session.
 pushkey --token pk_agent_... add STRIPE_KEY sk_live_...      # write scope
 pushkey --token pk_agent_... list --json                      # read scope
 PUSHKEY_AGENT_TOKEN=pk_agent_... pushkey inject /path/to/repo  # inject scope
+pushkey add --here [--folder PATH]                            # add a key for a folder (write + inject scopes)
+pushkey menu install|remove|status                            # Windows Explorer "Add key with Pushkey" entry; no vault unlock
 ```
 
-`--password pk_agent_...` also works — the CLI detects the `pk_agent_` prefix and routes through token auth automatically. Commands and their required scope: `get`/`list`/`status` → read; `add`/`rotate`/`set-backup`/`delete`/`import` → write; `inject` → inject. A token missing the required scope exits non-zero without touching the vault.
+`--password pk_agent_...` also works — the CLI detects the `pk_agent_` prefix and routes through token auth automatically. Commands and their required scope: `get`/`list`/`status`/`where` → read; `add`/`rotate`/`set-backup`/`delete`/`import` → write (`add --project` and `add --here` also need inject); `connect` → write + inject; `inject`/`sync` → inject. `pushkey project add|remove|dismiss-notice` need the master password. A token missing the required scope exits non-zero without touching the vault.
+
+Keys reach a project file only when connected: `pushkey project add PATH` registers a folder, `pushkey connect NAME --project PATH` (or `pushkey add NAME --project PATH`) shows the confirmation line `Save to <project> -> <environment> -> <file> as <var>` and writes it, `pushkey where NAME` lists a key's connections, and `pushkey sync` re-writes connected files after a rotation. An empty project no longer receives every key.
+
+`pushkey add --here` works from a folder: it finds the registered project the folder belongs to, lists names from `.env.example` that are not filled in yet, asks for the value with hidden typing, shows what it will write, and saves only after confirmation. Registering a new folder this way needs the master password; an agent token cannot. On Windows, `pushkey menu install` adds "Add key with Pushkey" to the File Explorer folder right-click menu (under "Show more options" on Windows 11); the menu command carries only the folder path, never a value.
 
 ## Local API (loopback only)
 
